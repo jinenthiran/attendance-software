@@ -1,0 +1,135 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user account profile.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 254 },
+        "displayName": { "type": "string", "maxLength": 150 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "CustomerLocation": {
+      "title": "CustomerLocation",
+      "description": "Master customer and branch location address record.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "locationName": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "fullAddress": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "city": { "type": "string", "maxLength": 100 },
+        "state": { "type": "string", "maxLength": 100 },
+        "pinCode": { "type": "string", "maxLength": 20 },
+        "customerCode": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["Active", "Inactive"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "customerName", "locationName", "fullAddress", "city", "state", "pinCode", "status", "createdAt", "updatedAt"]
+    },
+    "AttendanceTemplate": {
+      "title": "AttendanceTemplate",
+      "description": "Metadata and inspected layout properties of an original attendance PDF/image template.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "fileType": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "pageWidth": { "type": "number" },
+        "pageHeight": { "type": "number" },
+        "pageCount": { "type": "integer" },
+        "orientation": { "type": "string", "enum": ["portrait", "landscape"] },
+        "detectedMonthLabel": { "type": "string", "maxLength": 80 },
+        "detectedAddressSnippet": { "type": "string", "maxLength": 300 },
+        "detectedDayColumnsCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "name", "fileName", "fileType", "pageWidth", "pageHeight", "pageCount", "orientation", "detectedDayColumnsCount", "createdAt", "updatedAt"]
+    },
+    "GeneratedReport": {
+      "title": "GeneratedReport",
+      "description": "Generated attendance report metadata and verified present date summary.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "locationName": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "fullAddress": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "employeeName": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "month": { "type": "string", "minLength": 1, "maxLength": 30 },
+        "year": { "type": "integer" },
+        "presentDatesCount": { "type": "integer" },
+        "presentDays": { "type": "array" },
+        "filename": { "type": "string", "minLength": 1, "maxLength": 220 },
+        "validationStatus": { "type": "string", "enum": ["Passed", "Needs Review"] },
+        "templateName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "customerName", "locationName", "fullAddress", "employeeName", "month", "year", "presentDatesCount", "presentDays", "filename", "validationStatus", "templateName", "createdAt"]
+    },
+    "ProcessingHistoryItem": {
+      "title": "ProcessingHistoryItem",
+      "description": "Audit log record of a job card extraction or report generation run.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "action": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "locationName": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "monthLabel": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "documentsProcessed": { "type": "integer" },
+        "datesExtracted": { "type": "integer" },
+        "status": { "type": "string", "enum": ["Completed", "Warning", "Failed"] },
+        "notes": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "action", "customerName", "locationName", "monthLabel", "documentsProcessed", "datesExtracted", "status", "notes", "createdAt"]
+    },
+    "AppSettings": {
+      "title": "AppSettings",
+      "description": "Per-user workspace preferences for Sharp Attendance Software.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "companyName": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "defaultTechnician": { "type": "string", "maxLength": 150 },
+        "fuzzyMatchThreshold": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "companyName", "defaultTechnician", "fuzzyMatchThreshold", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profile document owned by the signed-in user."
+    },
+    "/users/{userId}/customers/{customerId}": {
+      "schema": { "$ref": "#/entities/CustomerLocation" },
+      "description": "Customer and location directory records owned by the user."
+    },
+    "/users/{userId}/templates/{templateId}": {
+      "schema": { "$ref": "#/entities/AttendanceTemplate" },
+      "description": "Saved attendance PDF/image template metadata owned by the user."
+    },
+    "/users/{userId}/reports/{reportId}": {
+      "schema": { "$ref": "#/entities/GeneratedReport" },
+      "description": "Generated attendance report summaries owned by the user."
+    },
+    "/users/{userId}/history/{historyId}": {
+      "schema": { "$ref": "#/entities/ProcessingHistoryItem" },
+      "description": "Processing history audit log items owned by the user."
+    },
+    "/users/{userId}/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/AppSettings" },
+      "description": "User workspace preferences document."
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "SHARP ATTENDANCE SOFTWARE",
+  "description": "Smart Attendance. Accurate Records. Professional Reports. Intelligent attendance management and original-format PDF automation for Sharp Pest Control Services.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

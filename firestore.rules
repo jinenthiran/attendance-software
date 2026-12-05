@@ -1,0 +1,200 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == userId && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.email is string && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() <= 150
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCustomer(data, userId) {
+      return data.keys().hasAll(['uid', 'customerName', 'locationName', 'fullAddress', 'city', 'state', 'pinCode', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'customerName', 'locationName', 'fullAddress', 'city', 'state', 'pinCode', 'customerCode', 'status', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == userId && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 150
+        && data.locationName is string && data.locationName.size() >= 1 && data.locationName.size() <= 150
+        && data.fullAddress is string && data.fullAddress.size() >= 1 && data.fullAddress.size() <= 400
+        && data.city is string && data.city.size() <= 100
+        && data.state is string && data.state.size() <= 100
+        && data.pinCode is string && data.pinCode.size() <= 20
+        && (!('customerCode' in data) || (data.customerCode is string && data.customerCode.size() <= 64))
+        && data.status is string && data.status in ['Active', 'Inactive']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTemplate(data, userId) {
+      return data.keys().hasAll(['uid', 'name', 'fileName', 'fileType', 'pageWidth', 'pageHeight', 'pageCount', 'orientation', 'detectedDayColumnsCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'name', 'fileName', 'fileType', 'pageWidth', 'pageHeight', 'pageCount', 'orientation', 'detectedMonthLabel', 'detectedAddressSnippet', 'detectedDayColumnsCount', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == userId && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 200
+        && data.fileType is string && data.fileType.size() >= 1 && data.fileType.size() <= 40
+        && data.pageWidth is number && data.pageWidth > 0 && data.pageWidth <= 5000
+        && data.pageHeight is number && data.pageHeight > 0 && data.pageHeight <= 5000
+        && data.pageCount is int && data.pageCount >= 1 && data.pageCount <= 200
+        && data.orientation is string && data.orientation in ['portrait', 'landscape']
+        && (!('detectedMonthLabel' in data) || (data.detectedMonthLabel is string && data.detectedMonthLabel.size() <= 80))
+        && (!('detectedAddressSnippet' in data) || (data.detectedAddressSnippet is string && data.detectedAddressSnippet.size() <= 300))
+        && data.detectedDayColumnsCount is int && data.detectedDayColumnsCount >= 0 && data.detectedDayColumnsCount <= 62
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidReport(data, userId) {
+      return data.keys().hasAll(['uid', 'customerName', 'locationName', 'fullAddress', 'employeeName', 'month', 'year', 'presentDatesCount', 'presentDays', 'filename', 'validationStatus', 'templateName', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'customerName', 'locationName', 'fullAddress', 'employeeName', 'month', 'year', 'presentDatesCount', 'presentDays', 'filename', 'validationStatus', 'templateName', 'createdAt'])
+        && data.uid is string && data.uid == userId && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 150
+        && data.locationName is string && data.locationName.size() >= 1 && data.locationName.size() <= 150
+        && data.fullAddress is string && data.fullAddress.size() >= 1 && data.fullAddress.size() <= 400
+        && data.employeeName is string && data.employeeName.size() >= 1 && data.employeeName.size() <= 150
+        && data.month is string && data.month.size() >= 1 && data.month.size() <= 30
+        && data.year is int && data.year >= 2000 && data.year <= 2100
+        && data.presentDatesCount is int && data.presentDatesCount >= 0 && data.presentDatesCount <= 31
+        && data.presentDays is list && data.presentDays.size() <= 31 && (data.presentDays.size() == 0 || data.presentDays[0] is string)
+        && data.filename is string && data.filename.size() >= 1 && data.filename.size() <= 220
+        && data.validationStatus is string && data.validationStatus in ['Passed', 'Needs Review']
+        && data.templateName is string && data.templateName.size() >= 1 && data.templateName.size() <= 160
+        && data.createdAt is timestamp;
+    }
+
+    function isValidHistory(data, userId) {
+      return data.keys().hasAll(['uid', 'action', 'customerName', 'locationName', 'monthLabel', 'documentsProcessed', 'datesExtracted', 'status', 'notes', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'action', 'customerName', 'locationName', 'monthLabel', 'documentsProcessed', 'datesExtracted', 'status', 'notes', 'createdAt'])
+        && data.uid is string && data.uid == userId && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 120
+        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 150
+        && data.locationName is string && data.locationName.size() >= 1 && data.locationName.size() <= 150
+        && data.monthLabel is string && data.monthLabel.size() >= 1 && data.monthLabel.size() <= 40
+        && data.documentsProcessed is int && data.documentsProcessed >= 0 && data.documentsProcessed <= 500
+        && data.datesExtracted is int && data.datesExtracted >= 0 && data.datesExtracted <= 500
+        && data.status is string && data.status in ['Completed', 'Warning', 'Failed']
+        && data.notes is string && data.notes.size() <= 500
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSettings(data, userId) {
+      return data.keys().hasAll(['uid', 'companyName', 'defaultTechnician', 'fuzzyMatchThreshold', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'companyName', 'defaultTechnician', 'fuzzyMatchThreshold', 'updatedAt'])
+        && data.uid is string && data.uid == userId && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 150
+        && data.defaultTechnician is string && data.defaultTechnician.size() <= 150
+        && data.fuzzyMatchThreshold is number && data.fuzzyMatchThreshold >= 0.1 && data.fuzzyMatchThreshold <= 1.0
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow create: if isValidId(userId) && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'updatedAt']);
+      allow delete: if false;
+
+      match /customers/{customerId} {
+        allow get: if isValidId(userId) && isValidId(customerId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(customerId) && isOwner(userId)
+          && isValidCustomer(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(customerId) && isOwner(userId)
+          && isValidCustomer(incoming(), userId)
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['customerName', 'locationName', 'fullAddress', 'city', 'state', 'pinCode', 'customerCode', 'status', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(customerId) && isOwner(userId);
+      }
+
+      match /templates/{templateId} {
+        allow get: if isValidId(userId) && isValidId(templateId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(templateId) && isOwner(userId)
+          && isValidTemplate(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(templateId) && isOwner(userId)
+          && isValidTemplate(incoming(), userId)
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'detectedMonthLabel', 'detectedAddressSnippet', 'detectedDayColumnsCount', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(templateId) && isOwner(userId);
+      }
+
+      match /reports/{reportId} {
+        allow get: if isValidId(userId) && isValidId(reportId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(reportId) && isOwner(userId)
+          && isValidReport(incoming(), userId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(reportId) && isOwner(userId);
+      }
+
+      match /history/{historyId} {
+        allow get: if isValidId(userId) && isValidId(historyId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(historyId) && isOwner(userId)
+          && isValidHistory(incoming(), userId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(historyId) && isOwner(userId);
+      }
+
+      match /settings/{settingId} {
+        allow get: if isValidId(userId) && isValidId(settingId) && isOwner(userId);
+        allow create: if isValidId(userId) && isValidId(settingId) && isOwner(userId)
+          && isValidSettings(incoming(), userId)
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(settingId) && isOwner(userId)
+          && isValidSettings(incoming(), userId)
+          && incoming().uid == existing().uid
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['companyName', 'defaultTechnician', 'fuzzyMatchThreshold', 'updatedAt']);
+        allow delete: if false;
+      }
+    }
+  }
+}
