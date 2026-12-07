@@ -77,6 +77,7 @@ export const SEED_TEMPLATES: AttendanceTemplateRecord[] = [
     detectedMonthLabel: 'NOVEMBER 2026',
     detectedAddressSnippet: 'Old Customer Address, Industrial Estate, Chennai',
     detectedDayColumnsCount: 31,
+    isDefault: true,
     createdAt: '2026-11-01T09:00:00.000Z',
     updatedAt: '2026-11-28T14:30:00.000Z',
   },
@@ -146,4 +147,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   companyName: 'SHARP PEST CONTROL SERVICES',
   defaultTechnician: 'R. Karthikeyan (PCO-104)',
   fuzzyMatchThreshold: 0.55,
+  defaultTemplateId: 'tpl-sharp-standard-a4',
+  filenameFormat: 'SHARP_ATTENDANCE_{CUSTOMER}_{LOCATION}_{MONTH}_{YEAR}.pdf',
+  processingConcurrency: 2,
+  retryAttempts: 1,
+  autoVerifyHighConfidence: true,
 };

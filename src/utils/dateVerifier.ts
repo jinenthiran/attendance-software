@@ -40,8 +40,31 @@ const WEEKDAYS = [
   'Saturday',
 ] as const;
 
+const SHORT_WEEKDAYS = [
+  'Sun',
+  'Mon',
+  'Tue',
+  'Wed',
+  'Thu',
+  'Fri',
+  'Sat',
+] as const;
+
+const STANDARD_MONTH_DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
+
+export function isLeapYear(year: number): boolean {
+  if (!Number.isInteger(year)) return false;
+  return year % 400 === 0 || (year % 4 === 0 && year % 100 !== 0);
+}
+
 export function getDaysInMonth(month: number, year: number): number {
-  return new Date(year, month, 0).getDate();
+  if (!Number.isInteger(month) || month < 1 || month > 12 || !Number.isInteger(year)) {
+    return 0;
+  }
+  if (month === 2) {
+    return isLeapYear(year) ? 29 : 28;
+  }
+  return STANDARD_MONTH_DAYS[month - 1];
 }
 
 export function formatDisplayDate(day: number, month: number, year: number): string {
@@ -57,8 +80,63 @@ export function formatIsoDate(day: number, month: number, year: number): string 
 }
 
 export function getWeekdayName(day: number, month: number, year: number): string {
-  const d = new Date(year, month - 1, day);
-  return WEEKDAYS[d.getDay()] ?? 'Unknown';
+  const d = new Date(Date.UTC(year, month - 1, day));
+  return WEEKDAYS[d.getUTCDay()] ?? 'Unknown';
+}
+
+export function getWeekday(date: number, month: number, year: number): string {
+  return getWeekdayName(date, month, year);
+}
+
+export function getShortWeekday(date: number, month: number, year: number): string {
+  const d = new Date(Date.UTC(year, month - 1, date));
+  return SHORT_WEEKDAYS[d.getUTCDay()] ?? 'Sun';
+}
+
+export interface MonthlyCalendarDay {
+  day: number;
+  dayPadded: string;
+  isoDate: string;
+  weekday: string;
+  shortWeekday: string;
+  isWeekend: boolean;
+}
+
+export interface MonthlyCalendar {
+  month: number;
+  monthName: string;
+  year: number;
+  totalDays: number;
+  isLeap: boolean;
+  days: MonthlyCalendarDay[];
+}
+
+export function generateMonthlyCalendar(month: number, year: number): MonthlyCalendar {
+  const totalDays = getDaysInMonth(month, year);
+  const monthName = MONTHS[month - 1] ?? 'Unknown';
+  const days: MonthlyCalendarDay[] = [];
+
+  for (let d = 1; d <= totalDays; d++) {
+    const weekday = getWeekday(d, month, year);
+    const shortWeekday = getShortWeekday(d, month, year);
+    days.push({
+      day: d,
+      dayPadded: String(d).padStart(2, '0'),
+      isoDate: formatIsoDate(d, month, year),
+      weekday,
+      shortWeekday,
+      isWeekend: shortWeekday === 'Sun' || shortWeekday === 'Sat',
+    });
+  }
+
+  return {
+    month,
+    monthName,
+    year,
+    totalDays,
+    isLeap: isLeapYear(year),
+    days,
+  };
 }
 
 export function parseDateString(
@@ -117,7 +195,7 @@ export function parseDateString(
 
 export function isValidCalendarDate(day: number, month: number, year: number): boolean {
   if (!Number.isInteger(day) || !Number.isInteger(month) || !Number.isInteger(year)) return false;
-  if (month < 1 || month > 12 || year < 2000 || year > 2100) return false;
+  if (month < 1 || month > 12 || year < 1900 || year > 2500) return false;
   const maxDay = getDaysInMonth(month, year);
   return day >= 1 && day <= maxDay;
 }
@@ -228,9 +306,10 @@ export function buildVerifiedDateRecords(
 }
 
 export function getUniqueConfirmedDays(records: ExtractedDateRecord[], selectedMonth: number, selectedYear: number): number[] {
+  const maxDay = getDaysInMonth(selectedMonth, selectedYear);
   const days = new Set<number>();
   for (const r of records) {
-    if (r.status === 'Confirmed' && r.month === selectedMonth && r.year === selectedYear && r.day >= 1 && r.day <= 31) {
+    if (r.status === 'Confirmed' && r.month === selectedMonth && r.year === selectedYear && r.day >= 1 && r.day <= maxDay) {
       days.add(r.day);
     }
   }
@@ -241,7 +320,8 @@ export function buildReportFilename(
   customerName: string,
   locationName: string,
   monthName: string,
-  year: number
+  year: number,
+  formatPattern?: string
 ): string {
   const clean = (s: string) =>
     s
@@ -249,6 +329,16 @@ export function buildReportFilename(
       .toUpperCase()
       .replace(/[^A-Z0-9]+/g, '_')
       .replace(/^_+|_+$/g, '') || 'UNKNOWN';
+
+  if (formatPattern && formatPattern.trim()) {
+    const rendered = formatPattern
+      .replace(/\{CUSTOMER\}/gi, clean(customerName))
+      .replace(/\{LOCATION\}/gi, clean(locationName))
+      .replace(/\{MONTH\}/gi, clean(monthName))
+      .replace(/\{YEAR\}/gi, String(year));
+    const withExt = rendered.toLowerCase().endsWith('.pdf') ? rendered : `${rendered}.pdf`;
+    return withExt.replace(/[^A-Za-z0-9._-]+/g, '_');
+  }
 
   return `SHARP_ATTENDANCE_${clean(customerName)}_${clean(locationName)}_${clean(monthName)}_${year}.pdf`;
 }

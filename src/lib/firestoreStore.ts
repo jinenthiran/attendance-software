@@ -5,7 +5,6 @@ import {
   getDoc,
   getDocs,
   limit,
-  orderBy,
   query,
   serverTimestamp,
   setDoc,
@@ -61,24 +60,25 @@ export async function fetchUserCustomers(uid: string): Promise<CustomerLocation[
     const q = query(
       collection(db, path),
       where('uid', '==', uid),
-      orderBy('customerName', 'asc'),
-      limit(200)
+      limit(500)
     );
     const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data();
-      return {
-        id: d.id,
-        customerName: String(data.customerName ?? ''),
-        locationName: String(data.locationName ?? ''),
-        fullAddress: String(data.fullAddress ?? ''),
-        city: String(data.city ?? ''),
-        state: String(data.state ?? ''),
-        pinCode: String(data.pinCode ?? ''),
-        ...(data.customerCode ? { customerCode: String(data.customerCode) } : {}),
-        status: data.status === 'Inactive' ? 'Inactive' : 'Active',
-      };
-    });
+    return snap.docs
+      .map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          customerName: String(data.customerName ?? ''),
+          locationName: String(data.locationName ?? ''),
+          fullAddress: String(data.fullAddress ?? ''),
+          city: String(data.city ?? ''),
+          state: String(data.state ?? ''),
+          pinCode: String(data.pinCode ?? ''),
+          ...(data.customerCode ? { customerCode: String(data.customerCode) } : {}),
+          status: (data.status === 'Inactive' ? 'Inactive' : 'Active') as 'Active' | 'Inactive',
+        };
+      })
+      .sort((a, b) => a.customerName.localeCompare(b.customerName));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
@@ -87,30 +87,35 @@ export async function fetchUserCustomers(uid: string): Promise<CustomerLocation[
 export async function saveUserCustomer(uid: string, item: CustomerLocation, isNew: boolean): Promise<void> {
   const id = sanitizeId(item.id);
   const path = `users/${uid}/customers/${id}`;
+  const safeLocation = clamp(item.locationName, 150) || 'Registered Site';
+  const payload: Record<string, unknown> = {
+    uid,
+    customerName: clamp(item.customerName, 150) || 'Customer',
+    locationName: safeLocation,
+    fullAddress: clamp(item.fullAddress, 400) || safeLocation,
+    city: clamp(item.city, 100),
+    state: clamp(item.state, 100),
+    pinCode: clamp(item.pinCode, 20),
+    status: item.status === 'Inactive' ? 'Inactive' : 'Active',
+    updatedAt: serverTimestamp(),
+  };
+  if (item.customerCode && item.customerCode.trim()) {
+    payload.customerCode = clamp(item.customerCode, 64);
+  }
+
+  let opType: OperationType = isNew ? OperationType.CREATE : OperationType.UPDATE;
   try {
     const ref = doc(db, `users/${uid}/customers`, id);
-    const payload: Record<string, unknown> = {
-      uid,
-      customerName: clamp(item.customerName, 150),
-      locationName: clamp(item.locationName, 150),
-      fullAddress: clamp(item.fullAddress, 400),
-      city: clamp(item.city, 100),
-      state: clamp(item.state, 100),
-      pinCode: clamp(item.pinCode, 20),
-      status: item.status === 'Inactive' ? 'Inactive' : 'Active',
-      updatedAt: serverTimestamp(),
-    };
-    if (item.customerCode && item.customerCode.trim()) {
-      payload.customerCode = clamp(item.customerCode, 64);
-    }
-
-    if (isNew) {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      opType = OperationType.CREATE;
       await setDoc(ref, { ...payload, createdAt: serverTimestamp() });
     } else {
+      opType = OperationType.UPDATE;
       await updateDoc(ref, payload);
     }
   } catch (error) {
-    handleFirestoreError(error, isNew ? OperationType.CREATE : OperationType.UPDATE, path);
+    handleFirestoreError(error, opType, path);
   }
 }
 
@@ -155,29 +160,121 @@ export async function fetchUserTemplates(uid: string): Promise<AttendanceTemplat
 export async function saveUserTemplate(uid: string, tpl: AttendanceTemplateRecord): Promise<void> {
   const id = sanitizeId(tpl.id);
   const path = `users/${uid}/templates/${id}`;
+  const rawWidth = Number(tpl.pageWidth);
+  const rawHeight = Number(tpl.pageHeight);
+  const rawPages = Number(tpl.pageCount);
+  const rawCols = Number(tpl.detectedDayColumnsCount);
+
+  const safeName = clamp(tpl.name, 160) || 'Master Attendance Template';
+  const safeFileName = clamp(tpl.fileName, 200) || 'template.pdf';
+  const safeFileType = clamp(tpl.fileType, 40) || 'application/pdf';
+  const safeDayCols = Number.isFinite(rawCols) ? Math.max(0, Math.min(62, Math.round(rawCols))) : 0;
+
+  let opType: OperationType = OperationType.CREATE;
   try {
-    const payload: Record<string, unknown> = {
-      uid,
-      name: clamp(tpl.name, 160),
-      fileName: clamp(tpl.fileName, 200),
-      fileType: clamp(tpl.fileType, 40),
-      pageWidth: Math.max(1, Math.min(5000, Number(tpl.pageWidth))),
-      pageHeight: Math.max(1, Math.min(5000, Number(tpl.pageHeight))),
-      pageCount: Math.max(1, Math.min(200, Math.round(tpl.pageCount))),
-      orientation: tpl.orientation === 'portrait' ? 'portrait' : 'landscape',
-      detectedDayColumnsCount: Math.max(0, Math.min(62, Math.round(tpl.detectedDayColumnsCount))),
-      createdAt: serverTimestamp(),
+    const ref = doc(db, `users/${uid}/templates`, id);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      opType = OperationType.CREATE;
+      const createPayload: Record<string, unknown> = {
+        uid,
+        name: safeName,
+        fileName: safeFileName,
+        fileType: safeFileType,
+        pageWidth: Number.isFinite(rawWidth) && rawWidth > 0 ? Math.min(5000, rawWidth) : 842,
+        pageHeight: Number.isFinite(rawHeight) && rawHeight > 0 ? Math.min(5000, rawHeight) : 595,
+        pageCount: Number.isFinite(rawPages) ? Math.max(1, Math.min(200, Math.round(rawPages))) : 1,
+        orientation: tpl.orientation === 'portrait' ? 'portrait' : 'landscape',
+        detectedDayColumnsCount: safeDayCols,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (tpl.detectedMonthLabel && tpl.detectedMonthLabel.trim()) {
+        createPayload.detectedMonthLabel = clamp(tpl.detectedMonthLabel, 80);
+      }
+      if (tpl.detectedAddressSnippet && tpl.detectedAddressSnippet.trim()) {
+        createPayload.detectedAddressSnippet = clamp(tpl.detectedAddressSnippet, 300);
+      }
+      await setDoc(ref, createPayload);
+    } else {
+      opType = OperationType.UPDATE;
+      const updatePayload: Record<string, unknown> = {
+        name: safeName,
+        detectedDayColumnsCount: safeDayCols,
+        updatedAt: serverTimestamp(),
+      };
+      if (tpl.detectedMonthLabel && tpl.detectedMonthLabel.trim()) {
+        updatePayload.detectedMonthLabel = clamp(tpl.detectedMonthLabel, 80);
+      }
+      if (tpl.detectedAddressSnippet && tpl.detectedAddressSnippet.trim()) {
+        updatePayload.detectedAddressSnippet = clamp(tpl.detectedAddressSnippet, 300);
+      }
+      await updateDoc(ref, updatePayload);
+    }
+  } catch (error) {
+    handleFirestoreError(error, opType, path);
+  }
+}
+
+export async function updateUserTemplateLayout(
+  uid: string,
+  templateId: string,
+  metadata: {
+    detectedMonthLabel?: string;
+    detectedAddressSnippet?: string;
+    detectedDayColumnsCount: number;
+  }
+): Promise<void> {
+  const id = sanitizeId(templateId);
+  const path = `users/${uid}/templates/${id}`;
+  const rawCols = Number(metadata.detectedDayColumnsCount);
+  const safeDayCols = Number.isFinite(rawCols) ? Math.max(0, Math.min(62, Math.round(rawCols))) : 0;
+
+  try {
+    const ref = doc(db, `users/${uid}/templates`, id);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return;
+
+    const updatePayload: Record<string, unknown> = {
+      detectedDayColumnsCount: safeDayCols,
       updatedAt: serverTimestamp(),
     };
-    if (tpl.detectedMonthLabel) {
-      payload.detectedMonthLabel = clamp(tpl.detectedMonthLabel, 80);
+    if (metadata.detectedMonthLabel && metadata.detectedMonthLabel.trim()) {
+      updatePayload.detectedMonthLabel = clamp(metadata.detectedMonthLabel, 80);
     }
-    if (tpl.detectedAddressSnippet) {
-      payload.detectedAddressSnippet = clamp(tpl.detectedAddressSnippet, 300);
+    if (metadata.detectedAddressSnippet && metadata.detectedAddressSnippet.trim()) {
+      updatePayload.detectedAddressSnippet = clamp(metadata.detectedAddressSnippet, 300);
     }
-    await setDoc(doc(db, `users/${uid}/templates`, id), payload);
+    await updateDoc(ref, updatePayload);
   } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function updateUserTemplateName(
+  uid: string,
+  templateId: string,
+  newName: string
+): Promise<void> {
+  const id = sanitizeId(templateId);
+  const path = `users/${uid}/templates/${id}`;
+  try {
+    await updateDoc(doc(db, `users/${uid}/templates`, id), {
+      name: clamp(newName, 160) || 'Master Attendance Template',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteUserTemplate(uid: string, templateId: string): Promise<void> {
+  const id = sanitizeId(templateId);
+  const path = `users/${uid}/templates/${id}`;
+  try {
+    await deleteDoc(doc(db, `users/${uid}/templates`, id));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
 
@@ -187,28 +284,31 @@ export async function fetchUserReports(uid: string): Promise<GeneratedReportReco
     const q = query(
       collection(db, path),
       where('uid', '==', uid),
-      orderBy('createdAt', 'desc'),
-      limit(100)
+      limit(200)
     );
     const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data();
-      return {
-        id: d.id,
-        customerName: String(data.customerName ?? ''),
-        locationName: String(data.locationName ?? ''),
-        fullAddress: String(data.fullAddress ?? ''),
-        employeeName: String(data.employeeName ?? ''),
-        month: String(data.month ?? ''),
-        year: Number(data.year ?? 2026),
-        presentDatesCount: Number(data.presentDatesCount ?? 0),
-        presentDays: Array.isArray(data.presentDays) ? data.presentDays.map(String) : [],
-        filename: String(data.filename ?? ''),
-        validationStatus: data.validationStatus === 'Needs Review' ? 'Needs Review' : 'Passed',
-        templateName: String(data.templateName ?? ''),
-        createdAt: data.createdAt?.toDate?.()?.toISOString() ?? new Date().toISOString(),
-      };
-    });
+    return snap.docs
+      .map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          customerName: String(data.customerName ?? ''),
+          locationName: String(data.locationName ?? ''),
+          fullAddress: String(data.fullAddress ?? ''),
+          employeeName: String(data.employeeName ?? ''),
+          month: String(data.month ?? ''),
+          year: Number(data.year ?? 2026),
+          presentDatesCount: Number(data.presentDatesCount ?? 0),
+          presentDays: Array.isArray(data.presentDays) ? data.presentDays.map(String) : [],
+          filename: String(data.filename ?? ''),
+          validationStatus: (data.validationStatus === 'Needs Review' ? 'Needs Review' : 'Passed') as
+            | 'Needs Review'
+            | 'Passed',
+          templateName: String(data.templateName ?? ''),
+          createdAt: data.createdAt?.toDate?.()?.toISOString() ?? new Date().toISOString(),
+        };
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
@@ -220,17 +320,17 @@ export async function saveUserReport(uid: string, report: GeneratedReportRecord)
   try {
     await setDoc(doc(db, `users/${uid}/reports`, id), {
       uid,
-      customerName: clamp(report.customerName, 150),
-      locationName: clamp(report.locationName, 150),
-      fullAddress: clamp(report.fullAddress, 400),
-      employeeName: clamp(report.employeeName, 150),
-      month: clamp(report.month, 30),
-      year: Math.max(2000, Math.min(2100, Math.round(report.year))),
-      presentDatesCount: Math.max(0, Math.min(31, Math.round(report.presentDatesCount))),
+      customerName: clamp(report.customerName, 150) || 'Customer',
+      locationName: clamp(report.locationName, 150) || 'Registered Site',
+      fullAddress: clamp(report.fullAddress, 400) || 'Registered Site Address',
+      employeeName: clamp(report.employeeName, 150) || 'Technician',
+      month: clamp(report.month, 30) || 'January',
+      year: Math.max(1900, Math.min(2500, Math.round(report.year || 2026))),
+      presentDatesCount: Math.max(0, Math.min(31, Math.round(report.presentDatesCount || 0))),
       presentDays: report.presentDays.slice(0, 31).map((s) => String(s).slice(0, 32)),
-      filename: clamp(report.filename, 220),
+      filename: clamp(report.filename, 220) || 'attendance_report.pdf',
       validationStatus: report.validationStatus === 'Needs Review' ? 'Needs Review' : 'Passed',
-      templateName: clamp(report.templateName, 160),
+      templateName: clamp(report.templateName, 160) || 'Master Template',
       createdAt: serverTimestamp(),
     });
   } catch (error) {
@@ -244,30 +344,30 @@ export async function fetchUserHistory(uid: string): Promise<ProcessingHistoryIt
     const q = query(
       collection(db, path),
       where('uid', '==', uid),
-      orderBy('createdAt', 'desc'),
-      limit(100)
+      limit(200)
     );
     const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data();
-      return {
-        id: d.id,
-        action: String(data.action ?? ''),
-        customerName: String(data.customerName ?? ''),
-        locationName: String(data.locationName ?? ''),
-        monthLabel: String(data.monthLabel ?? ''),
-        documentsProcessed: Number(data.documentsProcessed ?? 0),
-        datesExtracted: Number(data.datesExtracted ?? 0),
-        status:
-          data.status === 'Failed'
+    return snap.docs
+      .map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          action: String(data.action ?? ''),
+          customerName: String(data.customerName ?? ''),
+          locationName: String(data.locationName ?? ''),
+          monthLabel: String(data.monthLabel ?? ''),
+          documentsProcessed: Number(data.documentsProcessed ?? 0),
+          datesExtracted: Number(data.datesExtracted ?? 0),
+          status: (data.status === 'Failed'
             ? 'Failed'
             : data.status === 'Warning'
               ? 'Warning'
-              : 'Completed',
-        notes: String(data.notes ?? ''),
-        createdAt: data.createdAt?.toDate?.()?.toISOString() ?? new Date().toISOString(),
-      };
-    });
+              : 'Completed') as 'Completed' | 'Warning' | 'Failed',
+          notes: String(data.notes ?? ''),
+          createdAt: data.createdAt?.toDate?.()?.toISOString() ?? new Date().toISOString(),
+        };
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
@@ -279,12 +379,12 @@ export async function saveUserHistory(uid: string, item: ProcessingHistoryItem):
   try {
     await setDoc(doc(db, `users/${uid}/history`, id), {
       uid,
-      action: clamp(item.action, 120),
-      customerName: clamp(item.customerName, 150),
-      locationName: clamp(item.locationName, 150),
-      monthLabel: clamp(item.monthLabel, 40),
-      documentsProcessed: Math.max(0, Math.min(500, Math.round(item.documentsProcessed))),
-      datesExtracted: Math.max(0, Math.min(500, Math.round(item.datesExtracted))),
+      action: clamp(item.action, 120) || 'Attendance Action',
+      customerName: clamp(item.customerName, 150) || 'Customer',
+      locationName: clamp(item.locationName, 150) || 'Registered Site',
+      monthLabel: clamp(item.monthLabel, 40) || 'Current Period',
+      documentsProcessed: Math.max(0, Math.min(500, Math.round(item.documentsProcessed || 0))),
+      datesExtracted: Math.max(0, Math.min(500, Math.round(item.datesExtracted || 0))),
       status: item.status,
       notes: clamp(item.notes, 500),
       createdAt: serverTimestamp(),
@@ -297,14 +397,35 @@ export async function saveUserHistory(uid: string, item: ProcessingHistoryItem):
 export async function saveUserSettings(uid: string, settings: AppSettings): Promise<void> {
   const path = `users/${uid}/settings/preferences`;
   try {
+    const threshold = Number(settings.fuzzyMatchThreshold);
     await setDoc(doc(db, `users/${uid}/settings`, 'preferences'), {
       uid,
-      companyName: clamp(settings.companyName, 150),
+      companyName: clamp(settings.companyName, 150) || 'SHARP PEST CONTROL SERVICES',
       defaultTechnician: clamp(settings.defaultTechnician, 150),
-      fuzzyMatchThreshold: Math.max(0.1, Math.min(1.0, Number(settings.fuzzyMatchThreshold))),
+      fuzzyMatchThreshold: Number.isFinite(threshold) ? Math.max(0.1, Math.min(1.0, threshold)) : 0.72,
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function fetchUserSettings(uid: string): Promise<Partial<AppSettings> | null> {
+  const path = `users/${uid}/settings/preferences`;
+  try {
+    const snap = await getDoc(doc(db, `users/${uid}/settings`, 'preferences'));
+    if (!snap.exists()) return null;
+    const data = snap.data();
+    return {
+      ...(data.companyName ? { companyName: String(data.companyName) } : {}),
+      ...(data.defaultTechnician !== undefined
+        ? { defaultTechnician: String(data.defaultTechnician) }
+        : {}),
+      ...(typeof data.fuzzyMatchThreshold === 'number'
+        ? { fuzzyMatchThreshold: data.fuzzyMatchThreshold }
+        : {}),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
   }
 }

@@ -4,8 +4,33 @@ import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, ThinkingLevel, Type, type GenerateContentParameters } from '@google/genai';
+import {
+  createPartFromUri,
+  GoogleGenAI,
+  ThinkingLevel,
+  Type,
+  type GenerateContentParameters,
+  type Part,
+} from '@google/genai';
 import { chunkArray, parseGeminiError } from './src/utils/geminiErrors';
+import {
+  buildDocumentAnalysisPrompt,
+  resolveDocumentMimeType,
+  type DocumentAnalysisMode,
+} from './src/utils/documentMime';
+import {
+  ATTENDANCE_ACTION_CRITERIA,
+  ATTENDANCE_READINESS_CRITERIA,
+  buildAttendanceDecisionInput,
+  buildLocationDecisionInput,
+  extractMapsGroundingSources,
+  FACILITY_CATEGORY_CRITERIA,
+  LOCATION_QUALITY_CRITERIA,
+  parseAttendanceDecisionAnswers,
+  parseLocationDecisionAnswers,
+  type RawDecisionAnswer,
+  type RawGroundingChunk,
+} from './src/utils/decisionsAndMaps';
 
 dotenv.config();
 
@@ -17,7 +42,7 @@ app.use(express.json({ limit: '50mb' }));
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 25 * 1024 * 1024 },
+  limits: { fileSize: 45 * 1024 * 1024 },
 });
 
 function getGeminiClient(): GoogleGenAI {
@@ -37,11 +62,39 @@ function getGeminiClient(): GoogleGenAI {
   });
 }
 
+function getDecisionsClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    throw new Error(
+      'GEMINI_API_KEY is not configured. Please add your Gemini API key in Settings > Secrets.'
+    );
+  }
+  return new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
 // Extraction & embedding caches (avoid repeated Gemini calls for identical docs)
 const extractionCache = new Map<string, unknown>();
 const embeddingCache = new Map<string, number[]>();
 
 type FreeTierTextModel = 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite';
+
+function parseModelJson<T>(rawText: string | undefined, fallback: T): T {
+  const cleaned = (rawText ?? '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  if (!cleaned) return fallback;
+  return JSON.parse(cleaned) as T;
+}
 
 async function withQuotaBackoff<T>(fn: () => Promise<T>, maxRetries = 1): Promise<T> {
   let attempt = 0;
@@ -52,13 +105,15 @@ async function withQuotaBackoff<T>(fn: () => Promise<T>, maxRetries = 1): Promis
     } catch (err: unknown) {
       lastError = err;
       const parsed = parseGeminiError(err);
+      const shouldRetry =
+        (parsed.isQuotaError && !parsed.isDailyQuota) || parsed.isTransientError;
       // Never waste quota/time retrying daily quota exhaustion or multi-minute waits
-      if (!parsed.isQuotaError || parsed.isDailyQuota || attempt === maxRetries) {
+      if (!shouldRetry || attempt === maxRetries) {
         throw err;
       }
       const waitMs = parsed.retryAfterSeconds
-        ? Math.min(4000, Math.max(800, parsed.retryAfterSeconds * 1000))
-        : 800 * Math.pow(2, attempt);
+        ? Math.min(3500, Math.max(600, parsed.retryAfterSeconds * 1000))
+        : 600 * Math.pow(2, attempt);
       await new Promise((r) => setTimeout(r, waitMs));
       attempt++;
     }
@@ -77,7 +132,7 @@ async function generateContentWithFreeTierFallback(
     );
   } catch (primaryErr: unknown) {
     const parsed = parseGeminiError(primaryErr);
-    if (!parsed.isQuotaError) {
+    if (!parsed.isQuotaError && !parsed.isTransientError && parsed.status !== 404) {
       throw primaryErr;
     }
     return await withQuotaBackoff(
@@ -251,7 +306,7 @@ CRITICAL RULES:
             },
           }));
 
-          const parsed = JSON.parse((response.text ?? '{}').trim());
+          const parsed = parseModelJson<Record<string, unknown>>(response.text, {});
           extractionCache.set(item.cacheKey, parsed);
           results[item.index] = {
             documentId: item.doc.id,
@@ -318,9 +373,9 @@ CRITICAL RULES:
           },
         }));
 
-        const parsedBatch = JSON.parse((response.text ?? '{"items":[]}').trim()) as {
+        const parsedBatch = parseModelJson<{
           items?: Array<{ documentIndex?: number; [key: string]: unknown }>;
-        };
+        }>(response.text, { items: [] });
         const returnedItems = Array.isArray(parsedBatch.items) ? parsedBatch.items : [];
 
         batch.forEach((entry, bIdx) => {
@@ -397,7 +452,7 @@ app.post('/api/semantic-location-match', async (req, res) => {
       const embResponse = await withQuotaBackoff(() =>
         ai.models.embedContent({
           model: 'gemini-embedding-2',
-          contents: textsToEmbed,
+          contents: textsToEmbed.map((text) => ({ parts: [{ text }] })),
         })
       );
       const embeddings = embResponse.embeddings ?? [];
@@ -514,7 +569,7 @@ Locate bounding boxes in normalized 0..1000 coordinates (top-left origin: x from
       },
     }));
 
-    const parsed = JSON.parse((response.text ?? '{}').trim());
+    const parsed = parseModelJson<Record<string, unknown>>(response.text, {});
     res.json({ detected: parsed });
   } catch (error: unknown) {
     const parsed = parseGeminiError(error);
@@ -524,53 +579,184 @@ Locate bounding boxes in normalized 0..1000 coordinates (top-left origin: x from
 });
 
 /**
- * Analyze uploaded PDF, DOCX, XLSX, PPTX, or image documents using gemini-4-hydrogen
- * (with ThinkingLevel.HIGH for deep compliance/reconciliation analysis).
+ * Analyze uploaded PDF, DOCX, XLSX, PPTX, CSV, TXT, or image documents using gemini-4-hydrogen
+ * (with Files API support for >10MB files and ThinkingLevel.HIGH for deep compliance analysis).
  */
 app.post('/api/analyze-document', upload.single('file'), async (req, res) => {
+  let uploadedFileName: string | undefined;
+  let aiClient: GoogleGenAI | null = null;
   try {
     const file = req.file;
-    const question =
-      (req.body?.question as string) ||
-      'Summarize key points, customer locations, dates, and structured records in this document.';
+    const rawMode = String(req.body?.mode || 'qa').toLowerCase();
+    const mode: DocumentAnalysisMode =
+      rawMode === 'summarize' || rawMode === 'extract' ? rawMode : 'qa';
+    const question = buildDocumentAnalysisPrompt(mode, req.body?.question as string | undefined);
     const highThinking = req.body?.highThinking === 'true';
 
     if (!file) {
-      return res.status(400).json({ error: 'Please upload a PDF, DOCX, XLSX, PPTX, or image file.' });
+      return res
+        .status(400)
+        .json({ error: 'Please upload a PDF, DOCX, XLSX, PPTX, CSV, TXT, or image file.' });
+    }
+
+    const effectiveMime = resolveDocumentMimeType(file.originalname, file.mimetype);
+    if (!effectiveMime) {
+      return res.status(400).json({
+        error: `Unsupported file type (${file.originalname}). Supported formats: PDF, DOCX, XLSX, PPTX, CSV, TXT, PNG, JPG, WEBP.`,
+      });
     }
 
     const ai = getGeminiClient();
-    const base64Data = file.buffer.toString('base64');
+    aiClient = ai;
+
+    let filePart: Part;
+    const INLINE_LIMIT_BYTES = 10 * 1024 * 1024;
+
+    if (file.size > INLINE_LIMIT_BYTES) {
+      const uploaded = await ai.files.upload({
+        file: new Blob([new Uint8Array(file.buffer)], { type: effectiveMime }),
+        config: { mimeType: effectiveMime, displayName: file.originalname },
+      });
+      uploadedFileName = uploaded.name;
+
+      let state = uploaded.state;
+      let attempts = 0;
+      let currentFile = uploaded;
+      while (state === 'PROCESSING' && attempts < 15 && uploaded.name) {
+        await new Promise((r) => setTimeout(r, 1500));
+        currentFile = await ai.files.get({ name: uploaded.name });
+        state = currentFile.state;
+        attempts++;
+      }
+      if (state === 'FAILED' || !currentFile.uri) {
+        throw new Error('Uploaded file processing failed on Gemini Files API.');
+      }
+      filePart = createPartFromUri(currentFile.uri, currentFile.mimeType || effectiveMime);
+    } else {
+      filePart = {
+        inlineData: {
+          mimeType: effectiveMime,
+          data: file.buffer.toString('base64'),
+        },
+      };
+    }
+
+    if (mode === 'extract') {
+      const response = await generateContentWithFreeTierFallback(ai, (model) => ({
+        model,
+        contents: {
+          parts: [filePart, { text: question }],
+        },
+        config: {
+          systemInstruction:
+            'You are a precision document extractor for SHARP PEST CONTROL SERVICES. Extract ONLY values present in the uploaded file. Never fabricate customer names, addresses, PIN codes, or dates.',
+          responseMimeType: 'application/json',
+          ...(highThinking && model === 'gemini-4-hydrogen'
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } }
+            : {}),
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              summary: { type: Type.STRING },
+              keyFacts: { type: Type.ARRAY, items: { type: Type.STRING } },
+              records: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    customerName: { type: Type.STRING },
+                    locationName: { type: Type.STRING },
+                    fullAddress: { type: Type.STRING },
+                    city: { type: Type.STRING },
+                    state: { type: Type.STRING },
+                    pinCode: { type: Type.STRING },
+                    serviceDates: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  },
+                },
+              },
+            },
+          },
+        },
+      }));
+
+      const parsed = parseModelJson<{
+        summary?: string;
+        keyFacts?: string[];
+        records?: Array<{
+          customerName?: string;
+          locationName?: string;
+          fullAddress?: string;
+          city?: string;
+          state?: string;
+          pinCode?: string;
+          serviceDates?: string[];
+        }>;
+      }>(response.text, { summary: '', keyFacts: [], records: [] });
+
+      const formattedLines = [
+        parsed.summary ? `Summary:\n${parsed.summary}` : '',
+        parsed.keyFacts?.length
+          ? `\nKey Facts:\n${parsed.keyFacts.map((f) => `- ${f}`).join('\n')}`
+          : '',
+        parsed.records?.length
+          ? `\nExtracted Records (${parsed.records.length}):\n${parsed.records
+              .map(
+                (r, idx) =>
+                  `${idx + 1}. ${r.customerName || 'Unknown Customer'} — ${r.locationName || 'Site'}: ${r.fullAddress || 'Address not stated'}`
+              )
+              .join('\n')}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      return res.json({
+        fileName: file.originalname,
+        mimeType: effectiveMime,
+        mode,
+        usedFilesApi: Boolean(uploadedFileName),
+        analysis: formattedLines || response.text || 'No structured records detected.',
+        structuredRecords: parsed.records ?? [],
+        keyFacts: parsed.keyFacts ?? [],
+      });
+    }
 
     const response = await generateContentWithFreeTierFallback(ai, (model) => ({
       model,
       contents: {
-        parts: [
-          {
-            inlineData: {
-              mimeType: file.mimetype || 'application/pdf',
-              data: base64Data,
-            },
-          },
-          { text: question },
-        ],
+        parts: [filePart, { text: question }],
       },
       config: {
         systemInstruction:
           'You are a precision document analyst for SHARP PEST CONTROL SERVICES. Ground every answer strictly in the uploaded file. Never fabricate dates, addresses, or numbers.',
-        ...(highThinking ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } } : {}),
+        ...(highThinking && model === 'gemini-4-hydrogen'
+          ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } }
+          : {}),
       },
     }));
 
     res.json({
       fileName: file.originalname,
-      mimeType: file.mimetype,
+      mimeType: effectiveMime,
+      mode,
+      usedFilesApi: Boolean(uploadedFileName),
       analysis: response.text ?? '',
+      structuredRecords: [],
+      keyFacts: [],
     });
   } catch (error: unknown) {
     const parsed = parseGeminiError(error);
     console.error('Document analysis error:', parsed.userMessage);
-    res.status(parsed.status).json({ error: parsed.userMessage, code: parsed.isQuotaError ? 'QUOTA_EXHAUSTED' : 'API_ERROR' });
+    res.status(parsed.status).json({
+      error: parsed.userMessage,
+      code: parsed.isQuotaError ? 'QUOTA_EXHAUSTED' : 'API_ERROR',
+      isDailyQuota: parsed.isDailyQuota,
+      retryAfterSeconds: parsed.retryAfterSeconds,
+    });
+  } finally {
+    if (aiClient && uploadedFileName) {
+      await aiClient.files.delete({ name: uploadedFileName }).catch(() => {});
+    }
   }
 });
 
@@ -598,7 +784,9 @@ Identify any anomalies: duplicate dates across job cards, out-of-month dates, lo
       model,
       contents: prompt,
       config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
+        ...(model === 'gemini-4-hydrogen'
+          ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } }
+          : {}),
       },
     }));
 
@@ -607,6 +795,276 @@ Identify any anomalies: duplicate dates across job cards, out-of-month dates, lo
     const parsed = parseGeminiError(error);
     console.error('Reconciliation audit error:', parsed.userMessage);
     res.status(parsed.status).json({ error: parsed.userMessage, code: parsed.isQuotaError ? 'QUOTA_EXHAUSTED' : 'API_ERROR' });
+  }
+});
+
+/**
+ * Calibrated sign-off readiness & routing score using Gemini Decision 1 (Decisions API, v1beta).
+ */
+app.post('/api/score-attendance-batch', async (req, res) => {
+  try {
+    const {
+      customerName,
+      locationName,
+      fullAddress,
+      monthLabel,
+      employeeName,
+      extractedDates,
+      warnings,
+    } = req.body as {
+      customerName?: string;
+      locationName?: string;
+      fullAddress?: string;
+      monthLabel?: string;
+      employeeName?: string;
+      extractedDates?: Array<{
+        isoDate?: string;
+        confidence?: number;
+        status?: string;
+        inSelectedMonth?: boolean;
+        isDuplicate?: boolean;
+        notes?: string;
+      }>;
+      warnings?: string[];
+    };
+
+    if (!customerName?.trim() || !locationName?.trim()) {
+      return res.status(400).json({ error: 'Customer name and location name are required for decision scoring.' });
+    }
+
+    const decisionsAi = getDecisionsClient();
+    const inputText = buildAttendanceDecisionInput({
+      customerName: customerName.trim(),
+      locationName: locationName.trim(),
+      fullAddress: fullAddress?.trim() || '',
+      monthLabel: monthLabel?.trim() || '',
+      employeeName: employeeName?.trim() || '',
+      extractedDates: Array.isArray(extractedDates) ? extractedDates : [],
+      warnings: Array.isArray(warnings) ? warnings : [],
+    });
+
+    const result = await withQuotaBackoff(() =>
+      decisionsAi.decisions.create({
+        model: 'gemini-decision-1',
+        input: [{ type: 'text', text: inputText }],
+        questions: {
+          period_consistent: {
+            type: 'noul',
+            instructions:
+              'Are all present service dates in the batch consistent with the reporting period and free of duplicates or unresolved invalid entries?',
+            criteria: {
+              true_description:
+                'Every listed service date belongs to the reporting period, has no duplicate flag, and has valid verification status.',
+              false_description:
+                'Zero dates exist, or at least one date is out of month, duplicated, low confidence, or flagged invalid.',
+            },
+          },
+          recommended_action: {
+            type: 'choice',
+            instructions:
+              'Which sign-off action should the supervisor take for this attendance batch before PDF generation?',
+            criteria: ATTENDANCE_ACTION_CRITERIA,
+          },
+          readiness_score: {
+            type: 'score',
+            instructions:
+              'Rate how audit-ready this attendance batch is for generating the customer PDF report.',
+            criteria: [...ATTENDANCE_READINESS_CRITERIA],
+          },
+        },
+      })
+    );
+
+    if (!result.answers) {
+      return res.status(400).json({
+        error: 'Decisions API returned no answers for this batch.',
+        promptFeedback: result.prompt_feedback ?? null,
+      });
+    }
+
+    const report = parseAttendanceDecisionAnswers(
+      result.answers as Record<string, RawDecisionAnswer>
+    );
+    res.json({ report });
+  } catch (error: unknown) {
+    const parsed = parseGeminiError(error);
+    console.error('Attendance decision scoring error:', parsed.userMessage);
+    res.status(parsed.status).json({
+      error: parsed.userMessage,
+      code: parsed.isQuotaError ? 'QUOTA_EXHAUSTED' : 'DECISION_API_ERROR',
+    });
+  }
+});
+
+/**
+ * Calibrated site address completeness & facility categorization via Gemini Decision 1 (Decisions API).
+ */
+app.post('/api/score-location-record', async (req, res) => {
+  try {
+    const {
+      customerName,
+      locationName,
+      fullAddress,
+      city,
+      state,
+      pinCode,
+      customerCode,
+    } = req.body as {
+      customerName?: string;
+      locationName?: string;
+      fullAddress?: string;
+      city?: string;
+      state?: string;
+      pinCode?: string;
+      customerCode?: string;
+    };
+
+    if (!customerName?.trim() || !locationName?.trim() || !fullAddress?.trim()) {
+      return res.status(400).json({
+        error: 'Customer name, location name, and full address are required for site scoring.',
+      });
+    }
+
+    const decisionsAi = getDecisionsClient();
+    const inputText = buildLocationDecisionInput({
+      customerName: customerName.trim(),
+      locationName: locationName.trim(),
+      fullAddress: fullAddress.trim(),
+      city: city?.trim(),
+      state: state?.trim(),
+      pinCode: pinCode?.trim(),
+      customerCode: customerCode?.trim(),
+    });
+
+    const result = await withQuotaBackoff(() =>
+      decisionsAi.decisions.create({
+        model: 'gemini-decision-1',
+        input: [{ type: 'text', text: inputText }],
+        questions: {
+          address_complete: {
+            type: 'noul',
+            instructions:
+              'Does this customer location contain a dispatch-ready street or industrial site address with clear city and PIN/postal details?',
+            criteria: {
+              true_description:
+                'Includes specific building/plot/street, locality or industrial estate, city, and valid PIN/postal code.',
+              false_description:
+                'Vague, truncated, placeholder text, or missing city/postal identifiers.',
+            },
+          },
+          facility_category: {
+            type: 'choice',
+            instructions:
+              'Which commercial pest-control facility category best describes this customer location?',
+            criteria: FACILITY_CATEGORY_CRITERIA,
+          },
+          address_quality_score: {
+            type: 'score',
+            instructions:
+              'Rate the completeness and field-dispatch readiness of this customer site address.',
+            criteria: [...LOCATION_QUALITY_CRITERIA],
+          },
+        },
+      })
+    );
+
+    if (!result.answers) {
+      return res.status(400).json({
+        error: 'Decisions API returned no answers for this customer location.',
+        promptFeedback: result.prompt_feedback ?? null,
+      });
+    }
+
+    const report = parseLocationDecisionAnswers(
+      result.answers as Record<string, RawDecisionAnswer>
+    );
+    res.json({ report });
+  } catch (error: unknown) {
+    const parsed = parseGeminiError(error);
+    console.error('Location decision scoring error:', parsed.userMessage);
+    res.status(parsed.status).json({
+      error: parsed.userMessage,
+      code: parsed.isQuotaError ? 'QUOTA_EXHAUSTED' : 'DECISION_API_ERROR',
+    });
+  }
+});
+
+/**
+ * Live Google Maps Grounding verification for customer service sites using gemini-4-hydrogen + googleMaps tool.
+ */
+app.post('/api/maps-verify-location', async (req, res) => {
+  try {
+    const { customerName, locationName, fullAddress, city, state, pinCode, latLng } = req.body as {
+      customerName?: string;
+      locationName?: string;
+      fullAddress?: string;
+      city?: string;
+      state?: string;
+      pinCode?: string;
+      latLng?: { latitude?: number; longitude?: number } | null;
+    };
+
+    if (!locationName?.trim() && !fullAddress?.trim()) {
+      return res.status(400).json({ error: 'Location name or address is required for Google Maps verification.' });
+    }
+
+    const ai = getGeminiClient();
+    const hasCoords =
+      latLng &&
+      typeof latLng.latitude === 'number' &&
+      typeof latLng.longitude === 'number' &&
+      Number.isFinite(latLng.latitude) &&
+      Number.isFinite(latLng.longitude);
+
+    const prompt = `Verify the geographic location and real-world context for this SHARP PEST CONTROL SERVICES client site using Google Maps:
+- Customer: ${customerName?.trim() || 'N/A'}
+- Branch / Site Name: ${locationName?.trim() || 'N/A'}
+- Registered Address: ${fullAddress?.trim() || 'N/A'}
+- City / State / PIN: ${[city, state, pinCode].filter(Boolean).join(', ') || 'N/A'}
+
+Provide a concise verification summary covering:
+1. Confirmation of the area, industrial estate, or commercial landmark on Google Maps.
+2. Nearby road corridors or transit landmarks useful for field pest-control technician dispatch.
+3. Any address formatting or PIN observations.`;
+
+    const response = await withQuotaBackoff(() =>
+      ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          tools: [{ googleMaps: {} }],
+          ...(hasCoords
+            ? {
+                toolConfig: {
+                  retrievalConfig: {
+                    latLng: {
+                      latitude: latLng!.latitude!,
+                      longitude: latLng!.longitude!,
+                    },
+                  },
+                },
+              }
+            : {}),
+        },
+      })
+    );
+
+    const groundingChunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks as
+      | RawGroundingChunk[]
+      | undefined;
+    const places = extractMapsGroundingSources(groundingChunks);
+
+    res.json({
+      summaryText: response.text ?? '',
+      places,
+    });
+  } catch (error: unknown) {
+    const parsed = parseGeminiError(error);
+    console.error('Google Maps grounding error:', parsed.userMessage);
+    res.status(parsed.status).json({
+      error: parsed.userMessage,
+      code: parsed.isQuotaError ? 'QUOTA_EXHAUSTED' : 'MAPS_GROUNDING_ERROR',
+    });
   }
 });
 

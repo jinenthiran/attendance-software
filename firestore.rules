@@ -83,7 +83,7 @@ service cloud.firestore {
         && data.fullAddress is string && data.fullAddress.size() >= 1 && data.fullAddress.size() <= 400
         && data.employeeName is string && data.employeeName.size() >= 1 && data.employeeName.size() <= 150
         && data.month is string && data.month.size() >= 1 && data.month.size() <= 30
-        && data.year is int && data.year >= 2000 && data.year <= 2100
+        && data.year is int && data.year >= 1900 && data.year <= 2500
         && data.presentDatesCount is int && data.presentDatesCount >= 0 && data.presentDatesCount <= 31
         && data.presentDays is list && data.presentDays.size() <= 31 && (data.presentDays.size() == 0 || data.presentDays[0] is string)
         && data.filename is string && data.filename.size() >= 1 && data.filename.size() <= 220

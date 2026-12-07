@@ -266,20 +266,20 @@ export const AddressFieldMapperModal: React.FC<AddressFieldMapperModalProps> = (
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#172B4D]/70">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#071426]/70 backdrop-blur-[2px]">
       <div
         role="dialog"
         aria-modal="true"
         aria-label="Map PDF template field coordinates"
-        className="bg-white border border-[#C0C7D1] rounded-xl max-w-5xl w-full p-5 sm:p-6 shadow-2xl max-h-[94vh] flex flex-col gap-3.5"
+        className="bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-2xl max-w-5xl w-full p-5 sm:p-6 shadow-2xl max-h-[94vh] flex flex-col gap-3.5"
       >
-        <div className="flex items-start justify-between gap-4 border-b border-[#C0C7D1]/60 pb-3">
+        <div className="flex items-start justify-between gap-4 border-b border-[#DCE3EC] dark:border-[#1E3A63] pb-3">
           <div>
-            <div className="flex items-center gap-2 text-xs font-bold text-[#123B78] uppercase tracking-wide">
+            <div className="flex items-center gap-2 text-xs font-bold text-[#164B91] dark:text-[#60A5FA] uppercase tracking-wide">
               <Crosshair className="w-4 h-4" />
               <span>PDF Field Coordinate Mapping (Page {pageIndex + 1})</span>
             </div>
-            <p className="text-xs text-slate-600 mt-1">
+            <p className="text-xs text-[#5A6B82] dark:text-[#94A7C2] mt-1">
               Select a field tab below, click directly on the corresponding value position in the original PDF template, and save.
             </p>
           </div>
@@ -287,7 +287,7 @@ export const AddressFieldMapperModal: React.FC<AddressFieldMapperModalProps> = (
             type="button"
             onClick={onClose}
             aria-label="Close address field mapper"
-            className="p-1.5 text-slate-500 hover:text-[#172B4D]"
+            className="p-1.5 text-[#5A6B82] dark:text-[#94A7C2] hover:text-[#071426] dark:hover:text-white"
           >
             <X className="w-4 h-4" />
           </button>
@@ -308,10 +308,10 @@ export const AddressFieldMapperModal: React.FC<AddressFieldMapperModalProps> = (
               onClick={() => setActiveTab(t.key)}
               className={`px-3 py-1.5 text-xs font-semibold rounded-lg border ${
                 activeTab === t.key
-                  ? 'bg-[#123B78] text-white border-[#123B78]'
+                  ? 'bg-[#164B91] text-white border-[#164B91]'
                   : dirtyTabs[t.key]
-                    ? 'bg-emerald-50 text-[#059669] border-emerald-200 hover:bg-emerald-100'
-                    : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+                    ? 'bg-emerald-50 dark:bg-emerald-950/40 text-[#00B887] border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100'
+                    : 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800 hover:bg-amber-100'
               }`}
             >
               {t.label}
@@ -320,9 +320,9 @@ export const AddressFieldMapperModal: React.FC<AddressFieldMapperModalProps> = (
         </div>
 
         {/* Controls Bar */}
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 bg-[#F4F6FA] border border-[#C0C7D1]/70 rounded-lg p-3 text-xs">
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 bg-[#F5F7FC] dark:bg-[#071426] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-xl p-3 text-xs">
           <div>
-            <label htmlFor="mapper-width" className="block font-semibold text-slate-600 mb-1">
+            <label htmlFor="mapper-width" className="block font-semibold text-[#5A6B82] dark:text-[#94A7C2] mb-1">
               Available Width (pt)
             </label>
             <input
@@ -332,11 +332,11 @@ export const AddressFieldMapperModal: React.FC<AddressFieldMapperModalProps> = (
               max={Math.round(pageWidth - 20)}
               value={current.boxWidth}
               onChange={(e) => updateCurrent({ boxWidth: Math.max(80, Number(e.target.value) || 80) })}
-              className="w-full px-2.5 py-1.5 bg-white border border-[#C0C7D1] rounded font-mono"
+              className="w-full px-2.5 py-1.5 bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] text-[#071426] dark:text-white rounded font-mono"
             />
           </div>
           <div>
-            <label htmlFor="mapper-fontsize" className="block font-semibold text-slate-600 mb-1">
+            <label htmlFor="mapper-fontsize" className="block font-semibold text-[#5A6B82] dark:text-[#94A7C2] mb-1">
               Font Size (pt)
             </label>
             <input
@@ -349,18 +349,18 @@ export const AddressFieldMapperModal: React.FC<AddressFieldMapperModalProps> = (
               onChange={(e) =>
                 updateCurrent({ fontSize: Math.min(18, Math.max(7, Number(e.target.value) || 10)) })
               }
-              className="w-full px-2.5 py-1.5 bg-white border border-[#C0C7D1] rounded font-mono"
+              className="w-full px-2.5 py-1.5 bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] text-[#071426] dark:text-white rounded font-mono"
             />
           </div>
           <div>
-            <label htmlFor="mapper-maxlines" className="block font-semibold text-slate-600 mb-1">
+            <label htmlFor="mapper-maxlines" className="block font-semibold text-[#5A6B82] dark:text-[#94A7C2] mb-1">
               Max Lines
             </label>
             <select
               id="mapper-maxlines"
               value={current.maxLines}
               onChange={(e) => updateCurrent({ maxLines: Number(e.target.value) })}
-              className="w-full px-2.5 py-1.5 bg-white border border-[#C0C7D1] rounded"
+              className="w-full px-2.5 py-1.5 bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] text-[#071426] dark:text-white rounded"
             >
               {[1, 2, 3, 4].map((n) => (
                 <option key={n} value={n}>
@@ -370,14 +370,14 @@ export const AddressFieldMapperModal: React.FC<AddressFieldMapperModalProps> = (
             </select>
           </div>
           <div>
-            <label htmlFor="mapper-align" className="block font-semibold text-slate-600 mb-1">
+            <label htmlFor="mapper-align" className="block font-semibold text-[#5A6B82] dark:text-[#94A7C2] mb-1">
               Text Alignment
             </label>
             <select
               id="mapper-align"
               value={current.textAlign}
               onChange={(e) => updateCurrent({ textAlign: e.target.value as 'left' | 'center' | 'right' })}
-              className="w-full px-2.5 py-1.5 bg-white border border-[#C0C7D1] rounded"
+              className="w-full px-2.5 py-1.5 bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] text-[#071426] dark:text-white rounded"
             >
               <option value="left">Left</option>
               <option value="center">Center</option>
@@ -390,9 +390,9 @@ export const AddressFieldMapperModal: React.FC<AddressFieldMapperModalProps> = (
                 type="checkbox"
                 checked={current.isBold}
                 onChange={(e) => updateCurrent({ isBold: e.target.checked })}
-                className="w-4 h-4 accent-[#123B78]"
+                className="w-4 h-4 accent-[#164B91]"
               />
-              <span className="font-semibold text-[#172B4D]">Bold Font</span>
+              <span className="font-semibold text-[#071426] dark:text-white">Bold Font</span>
             </label>
           </div>
         </div>
@@ -444,22 +444,22 @@ export const AddressFieldMapperModal: React.FC<AddressFieldMapperModalProps> = (
         </div>
 
         {/* Footer Actions */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-[#C0C7D1]/60">
-          <p className="text-xs font-mono text-slate-600">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-[#DCE3EC] dark:border-[#1E3A63]">
+          <p className="text-xs font-mono text-[#5A6B82] dark:text-[#94A7C2]">
             Coordinates: x={current.boxX}pt, y={Math.round(current.boxTopPdf - current.fontSize - 1)}pt · width={Math.round(clampedWidth)}pt · {current.maxLines} line(s)
           </p>
           <div className="flex items-center gap-2.5 self-end sm:self-auto">
             <button
               type="button"
               onClick={onClose}
-              className="px-4 py-2 text-xs font-semibold text-slate-700 border border-[#C0C7D1] rounded-lg hover:bg-[#F4F6FA]"
+              className="px-4 py-2 text-xs font-semibold text-[#071426] dark:text-[#DCE3EC] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-xl hover:bg-[#F5F7FC] dark:hover:bg-[#163159]"
             >
               Cancel
             </button>
             <button
               type="button"
               onClick={handleConfirmSave}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-[#123B78] rounded-lg hover:bg-[#0D2B59]"
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-[#164B91] rounded-xl hover:bg-[#0E356B]"
             >
               <CheckCircle2 className="w-4 h-4" />
               <span>Save Field Coordinates</span>

@@ -1,7 +1,10 @@
 export type NavSection =
   | 'dashboard'
   | 'prepare'
+  | 'analyzer'
   | 'directory'
+  | 'locations'
+  | 'site3d'
   | 'templates'
   | 'reports'
   | 'history'
@@ -137,6 +140,35 @@ export interface PdfDayCellCoord {
   cellWidth: number;
   cellHeight: number;
   fontSize: number;
+  headerY?: number;
+  headerHeight?: number;
+  colLeftX?: number;
+  colRightX?: number;
+}
+
+export interface PdfCalendarTableMeta {
+  layoutType: 'horizontal_register' | 'monthly_grid';
+  maxTemplateDays: number;
+  headerY: number;
+  headerHeight: number;
+  markRowY: number;
+  markRowHeight: number;
+  gridLeftX: number;
+  gridRightX: number;
+  headerFontSize: number;
+  isBoldHeader: boolean;
+  colWidth: number;
+  weekdayRowY?: number;
+  headerBgColor?: {
+    r: number;
+    g: number;
+    b: number;
+  };
+  cellBgColor?: {
+    r: number;
+    g: number;
+    b: number;
+  };
 }
 
 export interface PdfTemplateLayout {
@@ -152,6 +184,7 @@ export interface PdfTemplateLayout {
   locationField: PdfFieldBox | null;
   employeeField: PdfFieldBox | null;
   dayCells: PdfDayCellCoord[];
+  calendarTable?: PdfCalendarTableMeta | null;
   rawTextPreview: string;
   detectionWarnings: string[];
 }
@@ -168,6 +201,8 @@ export interface AttendanceTemplateRecord {
   detectedMonthLabel?: string;
   detectedAddressSnippet?: string;
   detectedDayColumnsCount: number;
+  savedLayout?: PdfTemplateLayout;
+  isDefault?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -195,6 +230,10 @@ export interface PdfQualityReport {
   addressVerifiedInPdf?: boolean;
   addressVerificationDetail?: string;
   markedDaysCount: number;
+  calendarDaysCount?: number;
+  dateColumnsCount?: number;
+  removedInvalidColumns?: number[];
+  calendarValidated?: boolean;
   checks: QualityCheckItem[];
 }
 
@@ -232,4 +271,10 @@ export interface AppSettings {
   companyName: string;
   defaultTechnician: string;
   fuzzyMatchThreshold: number;
+  companyLogoDataUrl?: string;
+  defaultTemplateId?: string;
+  filenameFormat?: string;
+  processingConcurrency?: number;
+  retryAttempts?: number;
+  autoVerifyHighConfidence?: boolean;
 }

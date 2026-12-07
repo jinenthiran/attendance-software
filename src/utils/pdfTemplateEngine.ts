@@ -1,11 +1,13 @@
 import { PDFDocument, PDFPage, StandardFonts, rgb } from 'pdf-lib';
 import {
+  PdfCalendarTableMeta,
   PdfDayCellCoord,
   PdfFieldBox,
   PdfQualityReport,
   PdfTemplateLayout,
   QualityCheckItem,
 } from '../types/attendance';
+import { getDaysInMonth, getShortWeekday, MONTHS } from './dateVerifier';
 
 export interface TextSpanInput {
   str: string;
@@ -26,7 +28,26 @@ function isBoldFontName(fontName?: string): boolean {
 
 function isSerifFontName(fontName?: string): boolean {
   if (!fontName) return false;
-  return /(times|serif|georgia|garamond|cambria|palatino)/i.test(fontName);
+  if (/\bsans[-_\s]?serif\b/i.test(fontName)) return false;
+  return /\b(times|serif|georgia|garamond|cambria|palatino)\b/i.test(fontName);
+}
+
+/**
+ * Sanitizes text so StandardFonts (WinAnsi encoding) never throw on newlines,
+ * tabs, non-breaking spaces, Indian Rupee symbol, smart quotes, or other non-WinAnsi characters.
+ */
+export function sanitizeForWinAnsi(text: string): string {
+  return text
+    .replace(/[\r\n\t\u00A0\u2007\u202F]+/g, ' ')
+    .replace(/[\u2018\u2019\u201A\u201B]/g, "'")
+    .replace(/[\u201C\u201D\u201E\u201F]/g, '"')
+    .replace(/[\u2013\u2014\u2015\u2212]/g, '-')
+    .replace(/\u2026/g, '...')
+    .replace(/\u20B9/g, 'Rs. ')
+    .replace(/[\u2022\u25CF\u25AA]/g, '-')
+    .replace(/[^\x20-\x7E\xA1-\xFF]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 /**
@@ -641,6 +662,7 @@ export function analyzePageSpans(
   });
 
   const dayCells: PdfDayCellCoord[] = [];
+  let calendarTable: PdfCalendarTableMeta | null = null;
   const bestHorizontal = yClusters[0];
   const uniqueInBest = bestHorizontal ? new Set(bestHorizontal.items.map((i) => i.day)).size : 0;
 
@@ -659,31 +681,72 @@ export function analyzePageSpans(
     const orderedSpans = Array.from(byDay.entries()).sort((a, b) => a[0] - b[0]);
     const avgColGap =
       orderedSpans.length >= 2
-        ? (orderedSpans[orderedSpans.length - 1][1].x - orderedSpans[0][1].x) /
+        ? (orderedSpans[orderedSpans.length - 1][1].x +
+            orderedSpans[orderedSpans.length - 1][1].width / 2 -
+            (orderedSpans[0][1].x + orderedSpans[0][1].width / 2)) /
           Math.max(orderedSpans.length - 1, 1)
         : 18;
 
-    // Look for an employee/attendance row directly below the header row
+    // Look for an optional weekday row and the attendance marking row directly below the header row
     const headerY = bestHorizontal.y;
-    const lowerLines = lines.filter((l) => l.y < headerY - 10 && l.y > headerY - 70);
-    const targetRow = lowerLines.find((l) =>
-      /\b(present|attendance|pco|technician|operator|mark|status|1|2|sharp|ram|kumar|singh|raja)\b/i.test(
-        l.text
-      )
-    ) ?? lowerLines[0];
+    const lowerLines = lines.filter((l) => l.y < headerY - 8 && l.y > headerY - 75);
+    const weekdayLine = lowerLines.find((l) =>
+      /\b(mon|tue|wed|thu|fri|sat|sun)\b/i.test(l.text)
+    );
+    const candidateMarkLines = weekdayLine
+      ? lowerLines.filter((l) => l.y < weekdayLine.y - 6)
+      : lowerLines;
+    const targetRow =
+      candidateMarkLines.find((l) =>
+        /\b(present|attendance|pco|technician|operator|mark|status|1|2|sharp|ram|kumar|singh|raja)\b/i.test(
+          l.text
+        )
+      ) ??
+      candidateMarkLines[0] ??
+      lowerLines[0];
 
     const cellY = targetRow ? targetRow.y : headerY - 22;
-    const cellHeight = Math.max(14, Math.min(28, Math.abs(headerY - cellY)));
+    const rowSpan = Math.max(18, Math.min(34, Math.abs(headerY - cellY)));
+    const headerHeight = rowSpan;
+    const cellHeight = rowSpan;
+
+    const firstCenter = orderedSpans[0][1].x + orderedSpans[0][1].width / 2;
+    const lastCenter =
+      orderedSpans[orderedSpans.length - 1][1].x +
+      orderedSpans[orderedSpans.length - 1][1].width / 2;
+    const gridLeftX = firstCenter - avgColGap / 2;
+    const gridRightX = lastCenter + avgColGap / 2;
+    const sampleHeaderSpan = orderedSpans[0][1];
+
+    calendarTable = {
+      layoutType: 'horizontal_register',
+      maxTemplateDays: orderedSpans[orderedSpans.length - 1][0],
+      headerY,
+      headerHeight,
+      markRowY: cellY,
+      markRowHeight: cellHeight,
+      gridLeftX,
+      gridRightX,
+      headerFontSize: Math.max(7, Number((sampleHeaderSpan.height || 8.5).toFixed(1))),
+      isBoldHeader: isBoldFontName(sampleHeaderSpan.fontName),
+      colWidth: avgColGap,
+      weekdayRowY: weekdayLine?.y,
+    };
 
     for (const [day, sp] of orderedSpans) {
+      const centerX = sp.x + sp.width / 2;
       dayCells.push({
         day,
         pageIndex,
-        x: sp.x + sp.width / 2,
+        x: centerX,
         y: cellY,
         cellWidth: Math.max(12, avgColGap),
         cellHeight,
         fontSize: Math.max(8, Math.min(12, Math.round(sp.height || 10))),
+        headerY,
+        headerHeight,
+        colLeftX: centerX - avgColGap / 2,
+        colRightX: centerX + avgColGap / 2,
       });
     }
   } else if (daySpans.length >= 20) {
@@ -693,17 +756,35 @@ export function analyzePageSpans(
       const day = Number(sp.str.trim());
       if (seen.has(day)) continue;
       seen.add(day);
+      const centerX = sp.x + sp.width / 2;
       dayCells.push({
         day,
         pageIndex,
-        x: sp.x + sp.width / 2,
+        x: centerX,
         y: sp.y - 16,
         cellWidth: 24,
         cellHeight: 18,
         fontSize: 10,
+        headerY: sp.y,
+        headerHeight: Math.max(12, sp.height + 4),
+        colLeftX: centerX - 12,
+        colRightX: centerX + 12,
       });
     }
     dayCells.sort((a, b) => a.day - b.day);
+    calendarTable = {
+      layoutType: 'monthly_grid',
+      maxTemplateDays: dayCells[dayCells.length - 1]?.day ?? 31,
+      headerY: dayCells[0]?.headerY ?? 366,
+      headerHeight: 16,
+      markRowY: dayCells[0]?.y ?? 350,
+      markRowHeight: 18,
+      gridLeftX: Math.min(...dayCells.map((c) => c.colLeftX ?? c.x - 12)),
+      gridRightX: Math.max(...dayCells.map((c) => c.colRightX ?? c.x + 12)),
+      headerFontSize: 9,
+      isBoldHeader: true,
+      colWidth: 24,
+    };
   } else {
     detectionWarnings.push('Could not auto-detect day columns (1–31) in PDF text layer.');
   }
@@ -718,6 +799,7 @@ export function analyzePageSpans(
     locationField,
     employeeField,
     dayCells,
+    calendarTable,
     rawTextPreview,
     detectionWarnings,
   };
@@ -727,16 +809,229 @@ export interface ModifyOriginalPdfParams {
   originalPdfBytes: Uint8Array;
   layout: PdfTemplateLayout;
   monthYearText: string; // e.g. "DECEMBER 2026"
+  selectedMonth?: number; // 1..12
+  selectedYear?: number; // e.g. 2027
   fullAddress: string;
   customerName?: string;
   locationName?: string;
   employeeName?: string;
-  presentDays: number[]; // unique verified day numbers (1..31)
+  presentDays: number[]; // unique verified day numbers (1..daysInMonth)
 }
 
 export interface ModifyOriginalPdfResult {
   pdfBytes: Uint8Array;
   qualityReport: PdfQualityReport;
+}
+
+export interface DateColumnPosition extends PdfDayCellCoord {
+  dayPadded: string;
+  shortWeekday?: string;
+}
+
+export interface CalculatedCalendarColumns {
+  totalDays: number;
+  activeColumns: DateColumnPosition[];
+  removedColumns: PdfDayCellCoord[];
+  calendarTable: PdfCalendarTableMeta | null;
+}
+
+/**
+ * Parses a heading string like "FEBRUARY 2028" or "April 2027" into { month, year }.
+ */
+export function parseMonthYearLabel(
+  label: string
+): { month: number; year: number } | null {
+  const m = label.trim().match(/([A-Za-z]+)\s+(\d{4})/);
+  if (!m) return null;
+  const monthIdx = MONTHS.findIndex(
+    (name) => name.toLowerCase() === m[1].toLowerCase()
+  );
+  const year = Number(m[2]);
+  if (monthIdx === -1 || !Number.isInteger(year)) return null;
+  return { month: monthIdx + 1, year };
+}
+
+/**
+ * Formats the heading month and year text consistently (e.g. "APRIL 2027").
+ */
+export function updateMonthHeading(month: number, year: number): string {
+  const name = MONTHS[month - 1] ?? 'JANUARY';
+  return `${name.toUpperCase()} ${year}`;
+}
+
+/**
+ * Calculates active date column positions (1..totalDays) and identifies trailing
+ * invalid columns (> totalDays) for removal/blanking based on template layout.
+ */
+export function calculateDateColumnPositions(
+  totalDays: number,
+  templateLayout: PdfTemplateLayout,
+  month?: number,
+  year?: number
+): CalculatedCalendarColumns {
+  const sortedCells = templateLayout.dayCells
+    .slice()
+    .sort((a, b) => a.day - b.day);
+
+  const validExisting = sortedCells.filter((c) => c.day >= 1 && c.day <= totalDays);
+  const removedColumns = sortedCells.filter((c) => c.day > totalDays);
+  const meta = templateLayout.calendarTable ?? null;
+
+  let activeColumns: DateColumnPosition[] = validExisting.map((cell) => {
+    const colLeft = cell.colLeftX ?? cell.x - cell.cellWidth / 2;
+    const colRight = cell.colRightX ?? cell.x + cell.cellWidth / 2;
+    return {
+      ...cell,
+      colLeftX: colLeft,
+      colRightX: colRight,
+      dayPadded: String(cell.day).padStart(2, '0'),
+      shortWeekday: month && year ? getShortWeekday(cell.day, month, year) : undefined,
+    };
+  });
+
+  // If the master template has >=28 horizontal columns but fewer than totalDays (e.g. 28/30 -> 31),
+  // redistribute equal-width columns cleanly across the original grid bounds.
+  if (
+    meta &&
+    meta.layoutType === 'horizontal_register' &&
+    sortedCells.length >= 28 &&
+    sortedCells.length < totalDays
+  ) {
+    const totalGridW = Math.max(200, meta.gridRightX - meta.gridLeftX);
+    const colW = totalGridW / totalDays;
+    activeColumns = Array.from({ length: totalDays }, (_, idx) => {
+      const day = idx + 1;
+      const leftX = meta.gridLeftX + idx * colW;
+      const rightX = leftX + colW;
+      return {
+        day,
+        pageIndex: templateLayout.targetPageIndex,
+        x: leftX + colW / 2,
+        y: meta.markRowY,
+        cellWidth: colW,
+        cellHeight: meta.markRowHeight,
+        fontSize: Math.max(8, Math.min(11, meta.headerFontSize)),
+        headerY: meta.headerY,
+        headerHeight: meta.headerHeight,
+        colLeftX: leftX,
+        colRightX: rightX,
+        dayPadded: String(day).padStart(2, '0'),
+        shortWeekday: month && year ? getShortWeekday(day, month, year) : undefined,
+      };
+    });
+  }
+
+  return {
+    totalDays,
+    activeColumns,
+    removedColumns,
+    calendarTable: meta,
+  };
+}
+
+/**
+ * Clears any previous attendance marks inside all template day cells before
+ * stamping verified dates for the newly selected month/year.
+ */
+export function clearPreviousAttendanceMarks(
+  page: PDFPage,
+  dayCells: PdfDayCellCoord[],
+  calendarTable?: PdfCalendarTableMeta | null
+): void {
+  const cellBg = calendarTable?.cellBgColor
+    ? rgb(calendarTable.cellBgColor.r, calendarTable.cellBgColor.g, calendarTable.cellBgColor.b)
+    : rgb(1, 1, 1);
+
+  for (const cell of dayCells) {
+    const colLeft = cell.colLeftX ?? cell.x - cell.cellWidth / 2;
+    const colRight = cell.colRightX ?? cell.x + cell.cellWidth / 2;
+    const boxWidth = Math.max(4, colRight - colLeft - 1.8);
+    const rowH = cell.cellHeight || calendarTable?.markRowHeight || 28;
+    const boxBottom = cell.y - Math.max(6, Math.round(rowH * 0.36)) + 1.2;
+    const boxHeight = Math.max(10, rowH - 2.4);
+
+    page.drawRectangle({
+      x: colLeft + 0.9,
+      y: boxBottom,
+      width: boxWidth,
+      height: boxHeight,
+      color: cellBg,
+    });
+  }
+}
+
+/**
+ * Stamps capital 'P' inside verified active date columns strictly within 1..totalDays.
+ */
+export function applyVerifiedAttendanceDates(
+  page: PDFPage,
+  presentDays: number[],
+  activeColumns: DateColumnPosition[],
+  fontBold: Awaited<ReturnType<PDFDocument['embedFont']>>,
+  inkColor: ReturnType<typeof rgb>,
+  totalDays: number
+): { markedDaysCount: number; markedDays: number[] } {
+  const uniqueDays = Array.from(new Set(presentDays))
+    .filter((d) => Number.isInteger(d) && d >= 1 && d <= totalDays)
+    .sort((a, b) => a - b);
+
+  const markedDays: number[] = [];
+  for (const day of uniqueDays) {
+    const cell = activeColumns.find((c) => c.day === day);
+    if (!cell) continue;
+    const pSize = Math.max(8, Math.min(11, cell.fontSize));
+    const pWidth = fontBold.widthOfTextAtSize('P', pSize);
+    page.drawText('P', {
+      x: cell.x - pWidth / 2,
+      y: cell.y,
+      size: pSize,
+      font: fontBold,
+      color: inkColor,
+    });
+    markedDays.push(day);
+  }
+
+  return {
+    markedDaysCount: markedDays.length,
+    markedDays,
+  };
+}
+
+/**
+ * Validates that the generated calendar matches the exact day count of month/year,
+ * excludes invalid columns (29, 30, 31 when absent), and contains no out-of-range marks.
+ */
+export function validateGeneratedCalendar(params: {
+  month: number;
+  year: number;
+  monthYearText: string;
+  columns: CalculatedCalendarColumns;
+  templateDayCellsCount: number;
+  requestedPresentDays: number[];
+  markedDays: number[];
+}): { passed: boolean; detail: string } {
+  const expectedDays = getDaysInMonth(params.month, params.year);
+  const expectedMonthName = MONTHS[params.month - 1]?.toUpperCase() ?? '';
+  const headingOk =
+    params.monthYearText.toUpperCase().includes(expectedMonthName) &&
+    params.monthYearText.includes(String(params.year));
+
+  const hasFullGrid = params.templateDayCellsCount >= 28;
+  const colCountOk = hasFullGrid ? params.columns.activeColumns.length === expectedDays : true;
+  const noInvalidMarked = params.markedDays.every((d) => d >= 1 && d <= expectedDays);
+  const removedList = params.columns.removedColumns.map((c) => c.day);
+  const noInvalidActive = params.columns.activeColumns.every((c) => c.day >= 1 && c.day <= expectedDays);
+
+  const passed = headingOk && colCountOk && noInvalidMarked && noInvalidActive;
+  const removedMsg =
+    removedList.length > 0
+      ? `Removed invalid column(s): ${removedList.map((d) => String(d).padStart(2, '0')).join(', ')}.`
+      : 'All 31 day columns active.';
+  const detail = passed
+    ? `${MONTHS[params.month - 1]} ${params.year}: ${expectedDays} active columns (01-${String(expectedDays).padStart(2, '0')}). ${removedMsg}`
+    : `Calendar validation failed for ${MONTHS[params.month - 1]} ${params.year} (expected ${expectedDays} days).`;
+
+  return { passed, detail };
 }
 
 /**
@@ -773,13 +1068,17 @@ function wrapTextToWidth(
 export async function modifyOriginalAttendancePdf(
   params: ModifyOriginalPdfParams
 ): Promise<ModifyOriginalPdfResult> {
-  const originalDoc = await PDFDocument.load(params.originalPdfBytes);
+  const originalDoc = await PDFDocument.load(params.originalPdfBytes, {
+    ignoreEncryption: true,
+  });
   const origPageCount = originalDoc.getPageCount();
   const targetIdx = Math.min(Math.max(0, params.layout.targetPageIndex), origPageCount - 1);
   const origPage = originalDoc.getPage(targetIdx);
   const { width: origW, height: origH } = origPage.getSize();
 
-  const pdfDoc = await PDFDocument.load(params.originalPdfBytes);
+  const pdfDoc = await PDFDocument.load(params.originalPdfBytes, {
+    ignoreEncryption: true,
+  });
   const page: PDFPage = pdfDoc.getPage(targetIdx);
 
   const fontRegular = await pdfDoc.embedFont(StandardFonts.Helvetica);
@@ -813,16 +1112,17 @@ export async function modifyOriginalAttendancePdf(
   // 1. Replace Month & Year heading at its exact original position (preserving font, size, bold, color, and alignment)
   if (params.layout.monthField) {
     const mf = params.layout.monthField;
+    const monthText = sanitizeForWinAnsi(params.monthYearText);
     const font = pickFont(mf);
     const availableMonthW = Math.max(mf.width, mf.maxWidth ?? Math.max(120, origW - mf.x - 24));
     let monthFontSize = mf.fontSize;
     while (
       monthFontSize > 7 &&
-      font.widthOfTextAtSize(params.monthYearText, monthFontSize) > availableMonthW
+      font.widthOfTextAtSize(monthText, monthFontSize) > availableMonthW
     ) {
       monthFontSize = Math.max(7, Number((monthFontSize - 0.5).toFixed(1)));
     }
-    const drawnMonthW = font.widthOfTextAtSize(params.monthYearText, monthFontSize);
+    const drawnMonthW = font.widthOfTextAtSize(monthText, monthFontSize);
     const maskWidth = Math.max(mf.width + 4, drawnMonthW + 6);
     page.drawRectangle({
       x: mf.x - 1.5,
@@ -831,7 +1131,7 @@ export async function modifyOriginalAttendancePdf(
       height: mf.height + 6,
       color: pickBgColor(mf),
     });
-    page.drawText(params.monthYearText, {
+    page.drawText(monthText, {
       x: mf.x,
       y: mf.y,
       size: monthFontSize,
@@ -842,9 +1142,10 @@ export async function modifyOriginalAttendancePdf(
   }
 
   // 2. Replace Customer Address at its exact original position with intelligent fitting & full multi-line cover
-  if (params.layout.addressField && params.fullAddress.trim()) {
+  const safeAddressText = sanitizeForWinAnsi(params.fullAddress);
+  if (params.layout.addressField && safeAddressText) {
     const af = params.layout.addressField;
-    const addrText = params.fullAddress.trim();
+    const addrText = safeAddressText;
     const addrFont = pickFont(af);
 
     const availableWidth = Math.max(
@@ -921,10 +1222,11 @@ export async function modifyOriginalAttendancePdf(
   }
 
   // 3. Optional Employee / Technician Name replacement
-  if (params.layout.employeeField && params.employeeName?.trim()) {
+  const safeEmployeeName = params.employeeName ? sanitizeForWinAnsi(params.employeeName) : '';
+  if (params.layout.employeeField && safeEmployeeName) {
     const ef = params.layout.employeeField;
     const empFont = pickFont(ef);
-    const textWidth = empFont.widthOfTextAtSize(params.employeeName, ef.fontSize);
+    const textWidth = empFont.widthOfTextAtSize(safeEmployeeName, ef.fontSize);
     page.drawRectangle({
       x: ef.x - 1.5,
       y: ef.y - 3,
@@ -932,7 +1234,7 @@ export async function modifyOriginalAttendancePdf(
       height: ef.height + 6,
       color: pickBgColor(ef),
     });
-    page.drawText(params.employeeName.trim(), {
+    page.drawText(safeEmployeeName, {
       x: ef.x,
       y: ef.y,
       size: ef.fontSize,
@@ -942,9 +1244,10 @@ export async function modifyOriginalAttendancePdf(
   }
 
   // 3b. REQUIREMENT 1: Replace value after "Location:" with the selected CUSTOMER NAME
-  if (params.layout.locationField && params.customerName?.trim()) {
+  const safeCustomerName = params.customerName ? sanitizeForWinAnsi(params.customerName) : '';
+  if (params.layout.locationField && safeCustomerName) {
     const lf = params.layout.locationField;
-    const custText = params.customerName.trim();
+    const custText = safeCustomerName;
     const locFont = pickFont(lf);
     const availLocW = Math.max(lf.width, lf.maxWidth ?? Math.max(140, origW - lf.x - 36));
     let locFontSize = lf.fontSize;
@@ -969,10 +1272,10 @@ export async function modifyOriginalAttendancePdf(
     locationCustomerReplaced = true;
   }
 
-  if (params.layout.customerNameField && params.customerName?.trim()) {
+  if (params.layout.customerNameField && safeCustomerName) {
     const cf = params.layout.customerNameField;
     const custFont = pickFont(cf);
-    const textWidth = custFont.widthOfTextAtSize(params.customerName, cf.fontSize);
+    const textWidth = custFont.widthOfTextAtSize(safeCustomerName, cf.fontSize);
     page.drawRectangle({
       x: cf.x - 1.5,
       y: cf.y - 3,
@@ -980,7 +1283,7 @@ export async function modifyOriginalAttendancePdf(
       height: cf.height + 6,
       color: pickBgColor(cf),
     });
-    page.drawText(params.customerName.trim(), {
+    page.drawText(safeCustomerName, {
       x: cf.x,
       y: cf.y,
       size: cf.fontSize,
@@ -989,26 +1292,141 @@ export async function modifyOriginalAttendancePdf(
     });
   }
 
-  // 4. Mark capital 'P' inside each verified date column cell
-  const uniqueDays = Array.from(new Set(params.presentDays)).filter((d) => d >= 1 && d <= 31);
-  let markedDaysCount = 0;
+  // 4. Dynamic Calendar Columns & Verified 'P' Marking
+  const parsedHeadingPeriod = parseMonthYearLabel(params.monthYearText);
+  const resolvedMonth = params.selectedMonth ?? parsedHeadingPeriod?.month ?? 1;
+  const resolvedYear = params.selectedYear ?? parsedHeadingPeriod?.year ?? 2027;
+  const totalCalendarDays = getDaysInMonth(resolvedMonth, resolvedYear) || 31;
 
-  for (const day of uniqueDays) {
-    const cell = params.layout.dayCells.find((c) => c.day === day);
-    if (!cell) continue;
-    const pSize = Math.max(8, Math.min(11, cell.fontSize));
-    const pWidth = fontBold.widthOfTextAtSize('P', pSize);
-    const drawX = cell.x - pWidth / 2;
-    const drawY = cell.y;
-    page.drawText('P', {
-      x: drawX,
-      y: drawY,
-      size: pSize,
-      font: fontBold,
-      color: inkColor,
-    });
-    markedDaysCount++;
+  const calculatedColumns = calculateDateColumnPositions(
+    totalCalendarDays,
+    params.layout,
+    resolvedMonth,
+    resolvedYear
+  );
+
+  // Step 4A: Clear any previous marks from all template columns before marking new month
+  clearPreviousAttendanceMarks(page, params.layout.dayCells, params.layout.calendarTable);
+
+  // Step 4B: Remove/blank invalid date columns (e.g. 29, 30, 31 in Feb/Apr) without distorting table frame
+  const calendarMeta = params.layout.calendarTable;
+  if (calculatedColumns.removedColumns.length > 0) {
+    const headerBg = calendarMeta?.headerBgColor
+      ? rgb(calendarMeta.headerBgColor.r, calendarMeta.headerBgColor.g, calendarMeta.headerBgColor.b)
+      : rgb(0.95, 0.96, 0.98);
+    const cellBg = calendarMeta?.cellBgColor
+      ? rgb(calendarMeta.cellBgColor.r, calendarMeta.cellBgColor.g, calendarMeta.cellBgColor.b)
+      : rgb(1, 1, 1);
+    const borderGray = rgb(0.75, 0.78, 0.82);
+
+    if (calendarMeta?.layoutType === 'horizontal_register') {
+      const sortedRemoved = calculatedColumns.removedColumns.slice().sort((a, b) => a.day - b.day);
+      const firstRemovedLeft = sortedRemoved[0].colLeftX ?? sortedRemoved[0].x - sortedRemoved[0].cellWidth / 2;
+      const lastRemovedRight =
+        sortedRemoved[sortedRemoved.length - 1].colRightX ??
+        sortedRemoved[sortedRemoved.length - 1].x + sortedRemoved[sortedRemoved.length - 1].cellWidth / 2;
+
+      const rowH = calendarMeta.headerHeight || 30;
+      const headerBottomY = calendarMeta.headerY - Math.round(rowH * 0.36);
+      const headerTopY = headerBottomY + rowH;
+      const markBottomY = headerBottomY - (calendarMeta.markRowHeight || rowH);
+
+      const blankLeft = firstRemovedLeft + 0.6;
+      const blankW = Math.max(8, lastRemovedRight - blankLeft - 0.8);
+
+      // Blank out invalid day headers (29, 30, 31) cleanly while preserving top & bottom borders
+      page.drawRectangle({
+        x: blankLeft,
+        y: headerBottomY + 0.6,
+        width: blankW,
+        height: Math.max(10, headerTopY - headerBottomY - 1.2),
+        color: headerBg,
+      });
+
+      // Blank out invalid attendance cells cleanly
+      page.drawRectangle({
+        x: blankLeft,
+        y: markBottomY + 0.6,
+        width: blankW,
+        height: Math.max(10, headerBottomY - markBottomY - 1.2),
+        color: cellBg,
+      });
+
+      // Re-stroke closing right border on final valid column and middle row divider line cleanly
+      page.drawLine({
+        start: { x: firstRemovedLeft, y: markBottomY },
+        end: { x: firstRemovedLeft, y: headerTopY },
+        thickness: 0.7,
+        color: borderGray,
+      });
+      page.drawLine({
+        start: { x: firstRemovedLeft, y: headerBottomY },
+        end: { x: lastRemovedRight - 0.4, y: headerBottomY },
+        thickness: 0.6,
+        color: borderGray,
+      });
+    } else {
+      for (const remCell of calculatedColumns.removedColumns) {
+        const left = remCell.colLeftX ?? remCell.x - remCell.cellWidth / 2;
+        const w = (remCell.colRightX ?? remCell.x + remCell.cellWidth / 2) - left;
+        page.drawRectangle({
+          x: left + 0.8,
+          y: remCell.y - 4,
+          width: Math.max(8, w - 1.6),
+          height: remCell.cellHeight + (remCell.headerHeight ?? 16),
+          color: cellBg,
+        });
+      }
+    }
   }
+
+  // Step 4C: If template has a weekday row, refresh weekday labels for active columns
+  if (calendarMeta?.weekdayRowY && calculatedColumns.activeColumns.length > 0) {
+    for (const col of calculatedColumns.activeColumns) {
+      const wd = col.shortWeekday ?? getShortWeekday(col.day, resolvedMonth, resolvedYear);
+      const wdShort = wd.slice(0, 2).toUpperCase();
+      const colLeft = col.colLeftX ?? col.x - col.cellWidth / 2;
+      page.drawRectangle({
+        x: colLeft + 0.8,
+        y: calendarMeta.weekdayRowY - 3,
+        width: Math.max(8, col.cellWidth - 1.6),
+        height: 11,
+        color: rgb(1, 1, 1),
+      });
+      const tw = fontRegular.widthOfTextAtSize(wdShort, 6.5);
+      page.drawText(wdShort, {
+        x: col.x - tw / 2,
+        y: calendarMeta.weekdayRowY,
+        size: 6.5,
+        font: fontRegular,
+        color: inkColor,
+      });
+    }
+  }
+
+  // Step 4D: Mark capital 'P' inside each verified date column cell strictly within 1..totalCalendarDays
+  const uniqueDays = Array.from(new Set(params.presentDays))
+    .filter((d) => Number.isInteger(d) && d >= 1 && d <= totalCalendarDays)
+    .sort((a, b) => a - b);
+
+  const { markedDaysCount, markedDays } = applyVerifiedAttendanceDates(
+    page,
+    uniqueDays,
+    calculatedColumns.activeColumns,
+    fontBold,
+    inkColor,
+    totalCalendarDays
+  );
+
+  const calendarCheckResult = validateGeneratedCalendar({
+    month: resolvedMonth,
+    year: resolvedYear,
+    monthYearText: params.monthYearText,
+    columns: calculatedColumns,
+    templateDayCellsCount: params.layout.dayCells.length,
+    requestedPresentDays: uniqueDays,
+    markedDays,
+  });
 
   const savedBytes = await pdfDoc.save();
   const verifyDoc = await PDFDocument.load(savedBytes);
@@ -1025,6 +1443,13 @@ export async function modifyOriginalAttendancePdf(
       label: 'Page Dimensions & Orientation',
       passed: dimsPreserved && orientationPreserved && pageCountPreserved,
       detail: `${Math.round(genW)} × ${Math.round(genH)} pt (${genW >= genH ? 'Landscape' : 'Portrait'}), ${verifyDoc.getPageCount()} page(s)`,
+      severity: 'critical',
+    },
+    {
+      id: 'dynamic_calendar',
+      label: 'Dynamic Monthly Calendar Columns',
+      passed: calendarCheckResult.passed,
+      detail: calendarCheckResult.detail,
       severity: 'critical',
     },
     {
@@ -1091,6 +1516,13 @@ export async function modifyOriginalAttendancePdf(
       addressReplaced,
       addressOverflowWarning,
       markedDaysCount,
+      calendarDaysCount: totalCalendarDays,
+      dateColumnsCount:
+        calculatedColumns.activeColumns.length > 0
+          ? calculatedColumns.activeColumns.length
+          : totalCalendarDays,
+      removedInvalidColumns: calculatedColumns.removedColumns.map((c) => c.day),
+      calendarValidated: calendarCheckResult.passed,
       checks,
     },
   };

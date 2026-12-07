@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mapSpreadsheetRowsToCustomers, matchCustomerLocation } from './locationMatcher';
+import {
+  mapSpreadsheetRowsToCustomers,
+  matchCustomerLocation,
+  parseSpreadsheetRowsWithValidation,
+} from './locationMatcher';
 import { CustomerLocation } from '../types/attendance';
 
 const directory: CustomerLocation[] = [
@@ -79,4 +83,42 @@ test('maps spreadsheet rows cleanly into customer records', () => {
   assert.equal(mapped[0].customerName, 'Titan Precision Ltd');
   assert.equal(mapped[0].locationName, 'Hosur Plant 2');
   assert.equal(mapped[0].customerCode, 'SHP-2040');
+});
+
+test('parseSpreadsheetRowsWithValidation flags missing mandatory fields without dropping incomplete rows', () => {
+  const parsed = parseSpreadsheetRowsWithValidation([
+    {
+      'Customer Name': 'Delta Motors',
+      'Location Name': 'Oragadam Plant',
+      'Full Address': 'Plot 12, SIPCOT Oragadam, Tamil Nadu',
+      City: 'Kanchipuram',
+    },
+    {
+      'Customer Name': '',
+      'Location Name': 'Guindy Depot',
+      'Full Address': 'Guindy Estate, Chennai',
+    },
+    {
+      'Customer Name': 'Beta Pharma',
+      'Location Name': '',
+      'Full Address': '',
+      City: 'Chennai',
+    },
+    {
+      'Customer Name': '',
+      'Location Name': '',
+      'Full Address': '',
+    },
+  ]);
+
+  assert.equal(parsed.length, 3);
+  assert.equal(parsed[0].isValid, true);
+  assert.deepEqual(parsed[0].missingFields, []);
+
+  assert.equal(parsed[1].isValid, false);
+  assert.deepEqual(parsed[1].missingFields, ['Customer Name']);
+  assert.equal(parsed[1].rowNumber, 3);
+
+  assert.equal(parsed[2].isValid, false);
+  assert.deepEqual(parsed[2].missingFields, ['Location Name', 'Full Address']);
 });

@@ -17,6 +17,13 @@ import {
   X,
   RefreshCw,
   Crosshair,
+  Loader2,
+  MapPin,
+  Calendar,
+  Building2,
+  ShieldCheck,
+  ExternalLink,
+  Gauge,
 } from 'lucide-react';
 import {
   AppSettings,
@@ -26,6 +33,7 @@ import {
   GeneratedReportRecord,
   JobCardDocumentInput,
   JobCardExtractionResponse,
+  NavSection,
   PdfFieldBox,
   PdfQualityReport,
   PdfTemplateLayout,
@@ -42,14 +50,15 @@ import {
   buildVerifiedDateRecords,
   formatDisplayDate,
   formatIsoDate,
+  generateMonthlyCalendar,
   getUniqueConfirmedDays,
   getWeekdayName,
+  isValidCalendarDate,
   MONTHS,
 } from '../utils/dateVerifier';
 import {
   createSampleAttendancePdf,
   modifyOriginalAttendancePdf,
-  wrapImageAsOriginalPdf,
 } from '../utils/pdfTemplateEngine';
 import {
   inspectPdfWithPdfJs,
@@ -57,20 +66,55 @@ import {
   verifyModifiedPdfWithPdfJs,
 } from '../utils/pdfInspector';
 import { parseGeminiError } from '../utils/geminiErrors';
+import { AttendanceDecisionReport, MapsGroundingPlace } from '../utils/decisionsAndMaps';
 import { AddressFieldMapperModal, MappableFieldKey } from './AddressFieldMapperModal';
+import { PdfPreviewModal } from './PdfPreviewModal';
 
 interface PrepareAttendanceViewProps {
   customers: CustomerLocation[];
   settings: AppSettings;
-  preloadedTemplate: { bytes: Uint8Array; fileName: string } | null;
+  templates?: AttendanceTemplateRecord[];
+  defaultTemplateId?: string;
+  preloadedTemplate: {
+    bytes: Uint8Array;
+    fileName: string;
+    templateId?: string;
+    savedLayout?: PdfTemplateLayout;
+  } | null;
+  preselectedLocationId?: string | null;
+  preselectedPeriod?: { month: number; year: number } | null;
+  onGetTemplateBytes?: (tpl: AttendanceTemplateRecord) => Promise<Uint8Array>;
+  onUpdateTemplateLayout?: (templateId: string, layout: PdfTemplateLayout) => Promise<void> | void;
+  onNavigate?: (section: NavSection) => void;
   onClearPreloadedTemplate: () => void;
+  onClearPreselection?: () => void;
   onAddCustomer: (customer: CustomerLocation) => Promise<void> | void;
-  onSaveTemplate: (record: AttendanceTemplateRecord) => Promise<void> | void;
+  onSaveTemplate: (record: AttendanceTemplateRecord, rawPdfBytes?: Uint8Array) => Promise<void> | void;
   onSaveReport: (report: GeneratedReportRecord) => Promise<void> | void;
   onAddHistory: (item: ProcessingHistoryItem) => Promise<void> | void;
+  onNotify?: (type: 'success' | 'info' | 'warning' | 'error', title: string, detail?: string) => void;
 }
 
 type WorkflowStage = 'input' | 'verify' | 'complete';
+
+type PipelineStepStatus = 'pending' | 'processing' | 'completed' | 'error';
+
+interface PipelineStageItem {
+  id: string;
+  label: string;
+  status: PipelineStepStatus;
+  detail?: string;
+}
+
+const INITIAL_PIPELINE_STAGES: PipelineStageItem[] = [
+  { id: 'reading', label: '1. Reading Job Cards', status: 'pending' },
+  { id: 'extracting', label: '2. Extracting Present Dates', status: 'pending' },
+  { id: 'matching', label: '3. Matching Customer Location', status: 'pending' },
+  { id: 'address', label: '4. Retrieving Registered Address', status: 'pending' },
+  { id: 'calendar', label: '5. Updating Attendance Calendar', status: 'pending' },
+  { id: 'month_year', label: '6. Updating Month and Year', status: 'pending' },
+  { id: 'validating', label: '7. Validating Original PDF', status: 'pending' },
+];
 
 async function computeQuickHash(bytes: Uint8Array): Promise<string> {
   if (typeof crypto !== 'undefined' && crypto.subtle) {
@@ -134,20 +178,42 @@ async function compressImageForExtraction(
 export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
   customers,
   settings,
+  templates = [],
+  defaultTemplateId,
   preloadedTemplate,
+  preselectedLocationId,
+  preselectedPeriod,
+  onGetTemplateBytes,
+  onUpdateTemplateLayout,
+  onNavigate,
   onClearPreloadedTemplate,
+  onClearPreselection,
   onAddCustomer,
   onSaveTemplate,
   onSaveReport,
   onAddHistory,
+  onNotify,
 }) => {
   const [stage, setStage] = useState<WorkflowStage>('input');
 
-  // Section A: Month & Year
-  const [selectedMonth, setSelectedMonth] = useState<number>(12); // December
+  // Section A: Reporting Period & Dynamic Calendar Calculation
+  const [selectedMonth, setSelectedMonth] = useState<number>(12);
   const [selectedYear, setSelectedYear] = useState<number>(2026);
 
-  // Section B: Original Attendance Format Template
+  const monthlyCalendar = useMemo(
+    () => generateMonthlyCalendar(selectedMonth, selectedYear),
+    [selectedMonth, selectedYear]
+  );
+
+  // Section B: Primary Original Attendance Template (auto-loaded from Template Management)
+  const activePrimaryTemplate = useMemo(
+    () =>
+      templates.find((t) => t.id === defaultTemplateId || t.isDefault) ??
+      templates[0] ??
+      null,
+    [templates, defaultTemplateId]
+  );
+
   const [templateBytes, setTemplateBytes] = useState<Uint8Array | null>(null);
   const [templateFileName, setTemplateFileName] = useState<string>('');
   const [templateLayout, setTemplateLayout] = useState<PdfTemplateLayout | null>(null);
@@ -156,9 +222,10 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
   const [manualPageSelected, setManualPageSelected] = useState(false);
   const [templateLoading, setTemplateLoading] = useState(false);
   const [templateError, setTemplateError] = useState('');
+  const [templatePreviewModalOpen, setTemplatePreviewModalOpen] = useState(false);
   const [mapperModalOpen, setMapperModalOpen] = useState(false);
   const [mapperInitialTab, setMapperInitialTab] = useState<MappableFieldKey>('address');
-  const templateInputRef = useRef<HTMLInputElement | null>(null);
+  const loadedTemplateKeyRef = useRef<string>('');
 
   // Section C: Customer / Location Matching (Primary ID: selectedLocationId)
   const [locationQuery, setLocationQuery] = useState('');
@@ -174,11 +241,15 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
 
   // Section D: Handwritten Job Cards
   const [jobCards, setJobCards] = useState<JobCardDocumentInput[]>([]);
+  const [jobCardDragOver, setJobCardDragOver] = useState(false);
   const [jobCardNotice, setJobCardNotice] = useState('');
   const jobCardInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Processing & Extraction state
+  // Processing & Real-time Pipeline state
   const [processing, setProcessing] = useState(false);
+  const [pipelineStages, setPipelineStages] = useState<PipelineStageItem[]>(INITIAL_PIPELINE_STAGES);
+  const [completedDocNames, setCompletedDocNames] = useState<string[]>([]);
+  const [totalDocsInRun, setTotalDocsInRun] = useState(0);
   const [progressText, setProgressText] = useState('');
   const [extractionError, setExtractionError] = useState('');
   const [extractionIsQuota, setExtractionIsQuota] = useState(false);
@@ -192,6 +263,15 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
   const [evidenceDoc, setEvidenceDoc] = useState<JobCardDocumentInput | null>(null);
   const [reconcileLoading, setReconcileLoading] = useState(false);
   const [reconcileNote, setReconcileNote] = useState('');
+  const [decisionLoading, setDecisionLoading] = useState(false);
+  const [decisionReport, setDecisionReport] = useState<AttendanceDecisionReport | null>(null);
+  const [decisionError, setDecisionError] = useState('');
+  const [mapsVerifyLoading, setMapsVerifyLoading] = useState(false);
+  const [mapsVerifyResult, setMapsVerifyResult] = useState<{
+    summaryText: string;
+    places: MapsGroundingPlace[];
+  } | null>(null);
+  const [mapsVerifyError, setMapsVerifyError] = useState('');
   const [addressConfirmed, setAddressConfirmed] = useState(false);
   const [pdfGenError, setPdfGenError] = useState('');
 
@@ -203,6 +283,16 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
   const [qualityReport, setQualityReport] = useState<PdfQualityReport | null>(null);
   const [previewModalOpen, setPreviewModalOpen] = useState(false);
   const [compareTab, setCompareTab] = useState<'generated' | 'original'>('generated');
+
+  const updateStageStatus = (
+    id: string,
+    status: PipelineStepStatus,
+    detail?: string
+  ) => {
+    setPipelineStages((prev) =>
+      prev.map((s) => (s.id === id ? { ...s, status, ...(detail !== undefined ? { detail } : {}) } : s))
+    );
+  };
 
   // Always resolve directly from the Customer & Location Directory by Location ID
   const selectedDirectoryCustomer = useMemo(
@@ -233,10 +323,33 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
     return res.valid ? res.mapping : null;
   }, [effectiveCustomer, customers]);
 
+  const resetCalendarOnPeriodChange = (nextMonth: number, nextYear: number) => {
+    setSelectedMonth(nextMonth);
+    setSelectedYear(nextYear);
+    setDateRecords([]);
+    setNewManualDate('');
+    setGeneratedReport(null);
+    setGeneratedPdfBytes(null);
+    setGeneratedPreviewImg(null);
+    setQualityReport(null);
+    setPdfGenError('');
+    setDecisionReport(null);
+    setDecisionError('');
+    setReconcileNote('');
+    setAddressConfirmed(false);
+    setPipelineStages(INITIAL_PIPELINE_STAGES);
+  };
+
   const inspectAndLoadTemplateBytes = async (
     pdfBytes: Uint8Array,
     fileName: string,
-    forcedPageIndex?: number
+    forcedPageIndex?: number,
+    options?: {
+      skipSave?: boolean;
+      existingTemplateId?: string;
+      savedLayout?: PdfTemplateLayout;
+      silent?: boolean;
+    }
   ) => {
     setTemplateLoading(true);
     setTemplateError('');
@@ -248,6 +361,23 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
       });
 
       let finalLayout = inspected.layout;
+
+      // Preserve user-saved manual coordinates when reloading an existing primary template
+      if (options?.savedLayout && typeof forcedPageIndex !== 'number') {
+        finalLayout = {
+          ...finalLayout,
+          monthField: options.savedLayout.monthField ?? finalLayout.monthField,
+          addressField: options.savedLayout.addressField ?? finalLayout.addressField,
+          locationField: options.savedLayout.locationField ?? finalLayout.locationField,
+          employeeField: options.savedLayout.employeeField ?? finalLayout.employeeField,
+          customerNameField: options.savedLayout.customerNameField ?? finalLayout.customerNameField,
+          dayCells:
+            options.savedLayout.dayCells.length >= finalLayout.dayCells.length
+              ? options.savedLayout.dayCells
+              : finalLayout.dayCells,
+          calendarTable: options.savedLayout.calendarTable ?? finalLayout.calendarTable,
+        };
+      }
 
       // If scanned image-only PDF or image upload, call Gemini multimodal coordinate detector
       if (finalLayout.isScannedOrImage && inspected.pagePreviews[finalLayout.targetPageIndex]) {
@@ -333,23 +463,38 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
       setAddressConfirmed(false);
       setPdfGenError('');
 
-      await onSaveTemplate({
-        id: `tpl_${Date.now()}`,
-        name: fileName.replace(/\.[^.]+$/, ''),
-        fileName,
-        fileType: 'application/pdf',
-        pageWidth: Math.round(finalLayout.pageWidth),
-        pageHeight: Math.round(finalLayout.pageHeight),
-        pageCount: finalLayout.pageCount,
-        orientation: finalLayout.orientation,
-        detectedMonthLabel: finalLayout.monthField?.originalText,
-        detectedAddressSnippet: finalLayout.addressField?.originalText,
-        detectedDayColumnsCount: finalLayout.dayCells.length,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      });
+      if (options?.skipSave) {
+        if (options.existingTemplateId && !options.savedLayout) {
+          await onUpdateTemplateLayout?.(options.existingTemplateId, finalLayout);
+        }
+      } else {
+        await onSaveTemplate(
+          {
+            id: `tpl_${Date.now()}`,
+            name: fileName.replace(/\.[^.]+$/, ''),
+            fileName,
+            fileType: 'application/pdf',
+            pageWidth: Math.round(finalLayout.pageWidth),
+            pageHeight: Math.round(finalLayout.pageHeight),
+            pageCount: finalLayout.pageCount,
+            orientation: finalLayout.orientation,
+            detectedMonthLabel: finalLayout.monthField?.originalText,
+            detectedAddressSnippet: finalLayout.addressField?.originalText,
+            detectedDayColumnsCount: finalLayout.dayCells.length,
+            savedLayout: finalLayout,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          },
+          pdfBytes
+        );
+      }
+      if (!options?.silent) {
+        onNotify?.('success', 'Attendance Template Loaded', `${fileName} inspected cleanly.`);
+      }
     } catch (err) {
-      setTemplateError(err instanceof Error ? err.message : 'Unable to inspect uploaded template.');
+      const msg = err instanceof Error ? err.message : 'Unable to inspect uploaded template.';
+      setTemplateError(msg);
+      onNotify?.('error', 'Template Inspection Error', msg);
     } finally {
       setTemplateLoading(false);
     }
@@ -357,10 +502,71 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
 
   useEffect(() => {
     if (preloadedTemplate) {
-      void inspectAndLoadTemplateBytes(preloadedTemplate.bytes, preloadedTemplate.fileName);
+      loadedTemplateKeyRef.current = `preloaded:${preloadedTemplate.templateId ?? preloadedTemplate.fileName}`;
+      void inspectAndLoadTemplateBytes(preloadedTemplate.bytes, preloadedTemplate.fileName, undefined, {
+        skipSave: true,
+        existingTemplateId: preloadedTemplate.templateId ?? activePrimaryTemplate?.id,
+        savedLayout: preloadedTemplate.savedLayout,
+      });
       onClearPreloadedTemplate();
     }
   }, [preloadedTemplate]);
+
+  // Automatically load the saved Primary Master Template on first mount and whenever changed in Template Management
+  useEffect(() => {
+    if (preloadedTemplate) return;
+    const key = activePrimaryTemplate
+      ? `${activePrimaryTemplate.id}:${activePrimaryTemplate.fileName}`
+      : 'default_sample';
+    if (loadedTemplateKeyRef.current === key && templateBytes && templateLayout) {
+      return;
+    }
+    loadedTemplateKeyRef.current = key;
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const bytes =
+          activePrimaryTemplate && onGetTemplateBytes
+            ? await onGetTemplateBytes(activePrimaryTemplate)
+            : await createSampleAttendancePdf();
+        if (cancelled) return;
+        await inspectAndLoadTemplateBytes(
+          bytes,
+          activePrimaryTemplate?.fileName ?? 'SHARP_MASTER_ATTENDANCE_FORMAT.pdf',
+          undefined,
+          {
+            skipSave: Boolean(activePrimaryTemplate),
+            existingTemplateId: activePrimaryTemplate?.id,
+            savedLayout: activePrimaryTemplate?.savedLayout,
+            silent: true,
+          }
+        );
+      } catch {
+        // Error surfaced cleanly via templateError
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activePrimaryTemplate?.id, activePrimaryTemplate?.fileName]);
+
+  useEffect(() => {
+    if (preselectedLocationId) {
+      const found = customers.find((c) => c.id === preselectedLocationId);
+      if (found) {
+        setSelectedLocationId(found.id);
+        setLocationQuery(found.locationName);
+        setShowDropdown(false);
+      }
+      if (preselectedPeriod) {
+        resetCalendarOnPeriodChange(preselectedPeriod.month, preselectedPeriod.year);
+      }
+      setStage('input');
+      onClearPreselection?.();
+    }
+  }, [preselectedLocationId, preselectedPeriod]);
 
   // Re-target multi-page PDF page index when customer/location selection changes
   useEffect(() => {
@@ -393,59 +599,64 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
     }
   }, [effectiveCustomer?.id]);
 
-  const handleTemplateUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const raw = new Uint8Array(await file.arrayBuffer());
-    const pdfBytes =
-      file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')
-        ? raw
-        : await wrapImageAsOriginalPdf(raw, file.type || 'image/jpeg');
-    await inspectAndLoadTemplateBytes(pdfBytes, file.name);
-    if (templateInputRef.current) templateInputRef.current.value = '';
-  };
-
   const handleLoadSampleTemplate = async () => {
     const bytes = await createSampleAttendancePdf();
     await inspectAndLoadTemplateBytes(bytes, 'SHARP_MASTER_ATTENDANCE_FORMAT.pdf');
   };
 
-  const handleJobCardsUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files ?? []);
+  const processJobCardFiles = async (files: File[]) => {
     if (files.length === 0) return;
     setJobCardNotice('');
 
     const added: JobCardDocumentInput[] = [];
     const skippedDuplicates: string[] = [];
+    const failedFiles: string[] = [];
 
     for (const file of files) {
-      const rawBuf = new Uint8Array(await file.arrayBuffer());
-      const hash = await computeQuickHash(rawBuf);
-      const isDuplicateFile =
-        jobCards.some((j) => j.hash === hash) || added.some((j) => j.hash === hash);
-      if (isDuplicateFile) {
-        skippedDuplicates.push(file.name);
-        continue;
-      }
+      try {
+        const rawBuf = new Uint8Array(await file.arrayBuffer());
+        const hash = await computeQuickHash(rawBuf);
+        const isDuplicateFile =
+          jobCards.some((j) => j.hash === hash) || added.some((j) => j.hash === hash);
+        if (isDuplicateFile) {
+          skippedDuplicates.push(file.name);
+          continue;
+        }
 
-      const compressed = await compressImageForExtraction(file);
-      added.push({
-        id: `jc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-        fileName: file.name,
-        mimeType: compressed.mimeType,
-        sizeBytes: file.size,
-        hash,
-        dataUrl: compressed.dataUrl,
-        base64Data: compressed.base64Data,
-      });
+        const compressed = await compressImageForExtraction(file);
+        added.push({
+          id: `jc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          fileName: file.name,
+          mimeType: compressed.mimeType,
+          sizeBytes: file.size,
+          hash,
+          dataUrl: compressed.dataUrl,
+          base64Data: compressed.base64Data,
+        });
+      } catch {
+        failedFiles.push(file.name);
+      }
     }
 
     if (added.length > 0) {
       setJobCards((prev) => [...prev, ...added]);
+      onNotify?.('info', `${added.length} Job Card(s) Added`, added.map((a) => a.fileName).join(', '));
     }
+    const notices: string[] = [];
     if (skippedDuplicates.length > 0) {
-      setJobCardNotice(`Skipped duplicate file(s): ${skippedDuplicates.join(', ')}`);
+      notices.push(`Skipped duplicate file(s): ${skippedDuplicates.join(', ')}`);
     }
+    if (failedFiles.length > 0) {
+      notices.push(`Could not read file(s): ${failedFiles.join(', ')}`);
+    }
+    if (notices.length > 0) {
+      setJobCardNotice(notices.join(' · '));
+    }
+  };
+
+  const handleJobCardsUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []);
+    await processJobCardFiles(files);
     if (jobCardInputRef.current) jobCardInputRef.current.value = '';
   };
 
@@ -474,6 +685,7 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
     setNewCity('');
     setNewState('');
     setNewPin('');
+    onNotify?.('success', 'Customer Location Added', `${item.customerName} — ${item.locationName}`);
   };
 
   const handlePrepareAttendanceReport = async (retryOnlyFailed = false) => {
@@ -491,7 +703,7 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
     }
     if (jobCards.length === 0) {
       setExtractionError(
-        'Please upload at least one handwritten job card, or use Manual Verification Entry below.'
+        'Please upload at least one handwritten job card, or click "Proceed with manual date entry" above.'
       );
       return;
     }
@@ -502,42 +714,72 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
         : jobCards;
 
     setProcessing(true);
+    setTotalDocsInRun(docsToProcess.length);
+    setCompletedDocNames([]);
+    setPipelineStages([
+      { id: 'reading', label: '1. Reading Job Cards', status: 'processing', detail: `0 of ${docsToProcess.length} document(s) read` },
+      { id: 'extracting', label: '2. Extracting Present Dates', status: 'pending' },
+      { id: 'matching', label: '3. Matching Customer Location', status: 'completed', detail: `${effectiveCustomer.customerName} — ${effectiveCustomer.locationName}` },
+      { id: 'address', label: '4. Retrieving Registered Address', status: validatedMapping ? 'completed' : 'processing', detail: validatedMapping?.pdfAddress },
+      { id: 'calendar', label: '5. Updating Attendance Calendar', status: 'pending', detail: 'Ready after date review' },
+      { id: 'month_year', label: '6. Updating Month and Year', status: 'pending', detail: `${MONTHS[selectedMonth - 1].toUpperCase()} ${selectedYear}` },
+      { id: 'validating', label: '7. Validating Original PDF', status: 'pending' },
+    ]);
     setProgressText(`Reading ${docsToProcess.length} handwritten job card(s) with Gemini AI...`);
 
-    try {
-      const resp = await fetch('/api/extract-job-cards', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          documents: docsToProcess.map((d) => ({
-            id: d.id,
-            fileName: d.fileName,
-            mimeType: d.mimeType,
-            base64Data: d.base64Data,
-            hash: d.hash,
-          })),
-          selectedMonth,
-          selectedYear,
-        }),
-      });
+    const extractionItems: Array<{ sourceDocument: string; result: JobCardExtractionResponse }> = [];
+    const failedIds: string[] = [];
 
-      const data = await resp.json();
-      if (!resp.ok) {
-        setFailedDocIds(docsToProcess.map((d) => d.id));
-        const parsed = parseGeminiError(new Error(data.error || 'Job card extraction failed.'));
-        const isQuota = resp.status === 429 || data.code === 'QUOTA_EXHAUSTED' || parsed.isQuotaError;
-        setExtractionIsQuota(isQuota);
-        setExtractionIsDailyQuota(Boolean(data.isDailyQuota) || parsed.isDailyQuota);
-        throw new Error(parsed.userMessage);
+    try {
+      const configuredConcurrency = Math.max(1, Math.min(4, settings.processingConcurrency ?? 2));
+      const chunkSize = docsToProcess.length <= configuredConcurrency ? docsToProcess.length : configuredConcurrency;
+      let processedCount = 0;
+      for (let i = 0; i < docsToProcess.length; i += chunkSize) {
+        const chunk = docsToProcess.slice(i, i + chunkSize);
+        updateStageStatus('reading', 'processing', `${processedCount} of ${docsToProcess.length} processed`);
+        updateStageStatus('extracting', 'processing', `Analyzing ${chunk.map((c) => c.fileName).join(', ')}`);
+
+        const resp = await fetch('/api/extract-job-cards', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            documents: chunk.map((d) => ({
+              id: d.id,
+              fileName: d.fileName,
+              mimeType: d.mimeType,
+              base64Data: d.base64Data,
+              hash: d.hash,
+            })),
+            selectedMonth,
+            selectedYear,
+          }),
+        });
+
+        const data = await resp.json();
+        if (!resp.ok) {
+          failedIds.push(...docsToProcess.slice(i).map((d) => d.id));
+          setFailedDocIds(failedIds);
+          const parsed = parseGeminiError(new Error(data.error || 'Job card extraction failed.'));
+          const isQuota = resp.status === 429 || data.code === 'QUOTA_EXHAUSTED' || parsed.isQuotaError;
+          setExtractionIsQuota(isQuota);
+          setExtractionIsDailyQuota(Boolean(data.isDailyQuota) || parsed.isDailyQuota);
+          updateStageStatus('reading', 'error', parsed.userMessage);
+          updateStageStatus('extracting', 'error');
+          throw new Error(parsed.userMessage);
+        }
+
+        const chunkResults: Array<{ fileName: string; result: JobCardExtractionResponse }> =
+          data.results || [];
+        chunkResults.forEach((r) => {
+          extractionItems.push({ sourceDocument: r.fileName, result: r.result });
+        });
+        processedCount += chunk.length;
+        setCompletedDocNames((prev) => [...prev, ...chunk.map((c) => c.fileName)]);
+        updateStageStatus('reading', 'processing', `${processedCount} of ${docsToProcess.length} processed`);
       }
 
-      const extractionItems: Array<{ sourceDocument: string; result: JobCardExtractionResponse }> =
-        (data.results || []).map(
-          (r: { fileName: string; result: JobCardExtractionResponse }) => ({
-            sourceDocument: r.fileName,
-            result: r.result,
-          })
-        );
+      updateStageStatus('reading', 'completed', `${docsToProcess.length} of ${docsToProcess.length} job card(s) read`);
+      updateStageStatus('extracting', 'completed', `Present dates parsed for ${MONTHS[selectedMonth - 1]} ${selectedYear}`);
 
       const detectedTech =
         extractionItems.find((i) => i.result.technicianNameDetected?.trim())?.result
@@ -572,6 +814,10 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
         setExtractionIsDailyQuota(parsed.isDailyQuota);
       }
       setExtractionError(parsed.userMessage);
+      if (extractionItems.length > 0) {
+        const partialVerified = buildVerifiedDateRecords(extractionItems, selectedMonth, selectedYear);
+        setDateRecords(partialVerified);
+      }
     } finally {
       setProcessing(false);
       setProgressText('');
@@ -591,7 +837,9 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
       return;
     }
     setEmployeeName(settings.defaultTechnician);
-    setDateRecords([]);
+    if (dateRecords.length === 0) {
+      setDateRecords([]);
+    }
     setAddressConfirmed(false);
     setPdfGenError('');
     setStage('verify');
@@ -603,7 +851,7 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
     const year = Number(yStr);
     const month = Number(mStr);
     const day = Number(dStr);
-    if (!day || !month || !year) return;
+    if (!isValidCalendarDate(day, month, year)) return;
 
     const isoDate = formatIsoDate(day, month, year);
     const inSelectedMonth = month === selectedMonth && year === selectedYear;
@@ -657,6 +905,7 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
               displayDate: formatDisplayDate(day, month, year),
               weekday: getWeekdayName(day, month, year),
               inSelectedMonth,
+              isDuplicate: prev.some((other) => other.id !== id && other.isoDate === newIso),
               status: inSelectedMonth ? 'Confirmed' : 'Requires Verification',
             }
           : r
@@ -707,6 +956,64 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
     }
   };
 
+  const handleScoreAttendanceReadiness = async () => {
+    if (!effectiveCustomer) return;
+    setDecisionLoading(true);
+    setDecisionError('');
+    try {
+      const resp = await fetch('/api/score-attendance-batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          customerName: effectiveCustomer.customerName,
+          locationName: effectiveCustomer.locationName,
+          fullAddress: effectiveCustomer.fullAddress,
+          monthLabel: `${MONTHS[selectedMonth - 1]} ${selectedYear}`,
+          employeeName,
+          extractedDates: dateRecords,
+          warnings: templateLayout?.detectionWarnings ?? [],
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Decision scoring failed.');
+      setDecisionReport(data.report);
+    } catch (err) {
+      setDecisionError(parseGeminiError(err).userMessage);
+    } finally {
+      setDecisionLoading(false);
+    }
+  };
+
+  const handleVerifySelectedSiteOnMaps = async () => {
+    if (!effectiveCustomer) return;
+    setMapsVerifyLoading(true);
+    setMapsVerifyError('');
+    try {
+      const resp = await fetch('/api/maps-verify-location', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          customerName: effectiveCustomer.customerName,
+          locationName: effectiveCustomer.locationName,
+          fullAddress: effectiveCustomer.fullAddress,
+          city: effectiveCustomer.city,
+          state: effectiveCustomer.state,
+          pinCode: effectiveCustomer.pinCode,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Google Maps verification failed.');
+      setMapsVerifyResult({
+        summaryText: data.summaryText || '',
+        places: Array.isArray(data.places) ? data.places : [],
+      });
+    } catch (err) {
+      setMapsVerifyError(parseGeminiError(err).userMessage);
+    } finally {
+      setMapsVerifyLoading(false);
+    }
+  };
+
   const openFieldMapper = (tab: MappableFieldKey) => {
     setMapperInitialTab(tab);
     setMapperModalOpen(true);
@@ -726,7 +1033,6 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
     const monthName = MONTHS[selectedMonth - 1];
     const monthYearText = `${monthName.toUpperCase()} ${selectedYear}`;
 
-    // Pre-generation 3-point validation
     if (!templateLayout.locationField) {
       setPdfGenError(
         'PDF GENERATION STOPPED: The "Location:" field was not detected on the template. Map "1. Location: (Customer Name)" first.'
@@ -767,6 +1073,8 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
         originalPdfBytes: templateBytes,
         layout: templateLayout,
         monthYearText,
+        selectedMonth,
+        selectedYear,
         fullAddress: mapping.pdfAddress,
         customerName: mapping.customerName,
         locationName: mapping.locationName,
@@ -778,12 +1086,15 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
         !result.qualityReport.locationCustomerReplaced ||
         !result.qualityReport.monthReplaced ||
         !result.qualityReport.addressReplaced ||
-        result.qualityReport.addressOverflowWarning
+        result.qualityReport.addressOverflowWarning ||
+        result.qualityReport.calendarValidated === false
       ) {
         setPdfGenError(
-          !result.qualityReport.addressReplaced || result.qualityReport.addressOverflowWarning
-            ? 'ADDRESS REPLACEMENT FAILED. THE ORIGINAL ADDRESS HAS NOT BEEN MODIFIED.'
-            : 'PDF GENERATION STOPPED: One or more required PDF fields failed replacement.'
+          result.qualityReport.calendarValidated === false
+            ? `DYNAMIC CALENDAR VALIDATION FAILED for ${monthName} ${selectedYear}.`
+            : !result.qualityReport.addressReplaced || result.qualityReport.addressOverflowWarning
+              ? 'ADDRESS REPLACEMENT FAILED. THE ORIGINAL ADDRESS HAS NOT BEEN MODIFIED.'
+              : 'PDF GENERATION STOPPED: One or more required PDF fields failed replacement.'
         );
         return;
       }
@@ -800,6 +1111,9 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
         locationField: templateLayout.locationField,
         monthField: templateLayout.monthField,
         addressField: templateLayout.addressField,
+        dayCells: templateLayout.dayCells,
+        expectedDaysInMonth: monthlyCalendar.totalDays,
+        expectedPresentDays: confirmedDays,
         isScannedOrImage: templateLayout.isScannedOrImage,
       });
 
@@ -840,7 +1154,8 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
         mapping.customerName,
         mapping.locationName,
         monthName,
-        selectedYear
+        selectedYear,
+        settings.filenameFormat
       );
 
       const reportRecord: GeneratedReportRecord = {
@@ -880,8 +1195,15 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
       setGeneratedReport(reportRecord);
       setCompareTab('generated');
       setStage('complete');
-    } catch {
-      setPdfGenError('ADDRESS REPLACEMENT FAILED. THE ORIGINAL ADDRESS HAS NOT BEEN MODIFIED.');
+      onNotify?.('success', 'Attendance PDF Generated', filename);
+    } catch (err) {
+      console.error('PDF generation failed:', err);
+      const msg = err instanceof Error ? err.message : '';
+      setPdfGenError(
+        msg
+          ? `PDF GENERATION ERROR: ${msg}`
+          : 'ADDRESS REPLACEMENT FAILED. THE ORIGINAL ADDRESS HAS NOT BEEN MODIFIED.'
+      );
     } finally {
       setGeneratingPdf(false);
     }
@@ -896,6 +1218,18 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
     a.download = generatedReport.filename;
     a.click();
     URL.revokeObjectURL(url);
+    void onAddHistory({
+      id: `hist_dl_${Date.now()}`,
+      action: 'Report Downloaded',
+      customerName: generatedReport.customerName,
+      locationName: generatedReport.locationName,
+      monthLabel: `${generatedReport.month} ${generatedReport.year}`,
+      documentsProcessed: 1,
+      datesExtracted: generatedReport.presentDatesCount,
+      status: 'Completed',
+      notes: `Downloaded ${generatedReport.filename}.`,
+      createdAt: new Date().toISOString(),
+    });
   };
 
   const handleResetWorkflow = () => {
@@ -907,8 +1241,14 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
     setQualityReport(null);
     setExtractionError('');
     setReconcileNote('');
+    setDecisionReport(null);
+    setDecisionError('');
+    setMapsVerifyResult(null);
+    setMapsVerifyError('');
     setAddressConfirmed(false);
     setPdfGenError('');
+    setPipelineStages(INITIAL_PIPELINE_STAGES);
+    setCompletedDocNames([]);
   };
 
   const handleSaveMappedFields = (updated: {
@@ -916,24 +1256,30 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
     locationField: PdfFieldBox | null;
     monthField: PdfFieldBox | null;
   }) => {
-    setTemplateLayout((prev) =>
-      prev
-        ? {
-            ...prev,
-            addressField: updated.addressField ?? prev.addressField,
-            locationField: updated.locationField ?? prev.locationField,
-            monthField: updated.monthField ?? prev.monthField,
-            detectionWarnings: prev.detectionWarnings.filter(
-              (w) =>
-                (!updated.addressField || !w.toLowerCase().includes('address')) &&
-                (!updated.locationField || !w.toLowerCase().includes('location')) &&
-                (!updated.monthField || !w.toLowerCase().includes('month'))
-            ),
-          }
-        : prev
-    );
+    const nextLayout: PdfTemplateLayout | null = templateLayout
+      ? {
+          ...templateLayout,
+          addressField: updated.addressField ?? templateLayout.addressField,
+          locationField: updated.locationField ?? templateLayout.locationField,
+          monthField: updated.monthField ?? templateLayout.monthField,
+          detectionWarnings: templateLayout.detectionWarnings.filter(
+            (w) =>
+              (!updated.addressField || !w.toLowerCase().includes('address')) &&
+              (!updated.locationField || !w.toLowerCase().includes('location')) &&
+              (!updated.monthField || !w.toLowerCase().includes('month'))
+          ),
+        }
+      : null;
+
+    if (nextLayout) {
+      setTemplateLayout(nextLayout);
+      if (activePrimaryTemplate) {
+        void onUpdateTemplateLayout?.(activePrimaryTemplate.id, nextLayout);
+      }
+    }
     setMapperModalOpen(false);
     setPdfGenError('');
+    onNotify?.('success', 'PDF Field Coordinates Saved');
   };
 
   const addressMapperModal = templateLayout ? (
@@ -958,6 +1304,51 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
     />
   ) : null;
 
+  const stageStepBar = (
+    <div className="bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-2xl px-5 py-3.5 shadow-[0_1px_2px_rgba(7,20,38,0.04)] flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center gap-3 sm:gap-6 text-xs font-semibold">
+        {[
+          { key: 'input' as const, num: '1', label: 'Setup & Uploads' },
+          { key: 'verify' as const, num: '2', label: 'Verify Attendance' },
+          { key: 'complete' as const, num: '3', label: 'Validated PDF Report' },
+        ].map((step, idx) => {
+          const isCurrent = stage === step.key;
+          const isCompleted =
+            (step.key === 'input' && stage !== 'input') ||
+            (step.key === 'verify' && stage === 'complete');
+          return (
+            <div key={step.key} className="flex items-center gap-2">
+              <span
+                className={`w-6 h-6 rounded-lg flex items-center justify-center font-mono text-xs transition-colors ${
+                  isCompleted
+                    ? 'bg-[#00B887] text-white'
+                    : isCurrent
+                      ? 'bg-[#164B91] dark:bg-[#3478F6] text-white'
+                      : 'bg-[#F5F7FC] dark:bg-[#071426] text-[#5A6B82] dark:text-[#94A7C2] border border-[#DCE3EC] dark:border-[#1E3A63]'
+                }`}
+              >
+                {isCompleted ? '✓' : step.num}
+              </span>
+              <span
+                className={
+                  isCurrent || isCompleted
+                    ? 'text-[#071426] dark:text-white'
+                    : 'text-[#5A6B82] dark:text-[#94A7C2]'
+                }
+              >
+                {step.label}
+              </span>
+              {idx < 2 && <span className="text-[#DCE3EC] dark:text-[#1E3A63] hidden sm:inline">·</span>}
+            </div>
+          );
+        })}
+      </div>
+      <span className="text-xs text-[#5A6B82] dark:text-[#94A7C2] font-mono tabular-nums">
+        {MONTHS[selectedMonth - 1]} {selectedYear}
+      </span>
+    </div>
+  );
+
   // =========================================================================
   // STAGE 1: PREPARE MONTHLY ATTENDANCE
   // =========================================================================
@@ -973,35 +1364,60 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
       return (
         c.locationName.toLowerCase().includes(q) ||
         c.customerName.toLowerCase().includes(q) ||
-        c.fullAddress.toLowerCase().includes(q)
+        c.fullAddress.toLowerCase().includes(q) ||
+        (c.customerCode ?? '').toLowerCase().includes(q)
       );
     });
 
     return (
-      <div className="max-w-5xl space-y-6">
-        <div className="bg-white border border-[#C0C7D1]/80 rounded-xl p-6">
-          <p className="text-xs font-semibold tracking-wide text-[#059669] uppercase">
-            Sharp Pest Control Services
+      <div className="max-w-5xl space-y-5 animate-view-enter">
+        <div className="bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-2xl p-6 shadow-[0_1px_2px_rgba(7,20,38,0.04)]">
+          <p className="text-xs font-semibold tracking-wider text-[#00B887] uppercase">
+            Sharp Pest Control Services · Original PDF Automation
           </p>
-          <h2 className="text-xl font-bold text-[#172B4D] mt-1">PREPARE MONTHLY ATTENDANCE</h2>
-          <p className="text-sm text-slate-600 mt-1">
-            Select the reporting month, upload the original company attendance format, match the customer location, and upload handwritten job cards.
+          <h2 className="text-xl sm:text-2xl font-bold text-[#071426] dark:text-white tracking-tight mt-1">
+            CREATE ATTENDANCE REPORT
+          </h2>
+          <p className="text-sm text-[#5A6B82] dark:text-[#94A7C2] mt-1">
+            Prepare accurate monthly customer attendance reports from uploaded job cards while preserving your Primary Master Template.
           </p>
         </div>
 
-        {/* A. SELECT MONTH */}
-        <section className="bg-white border border-[#C0C7D1]/80 rounded-xl p-6 space-y-4">
-          <h3 className="text-base font-bold text-[#172B4D]">A. Select Month</h3>
+        {stageStepBar}
+
+        {/* SECTION A: REPORTING PERIOD & DYNAMIC CALENDAR PREVIEW */}
+        <section className="bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-2xl p-6 space-y-5 shadow-[0_1px_2px_rgba(7,20,38,0.04)]">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-lg bg-[#EBF1FA] dark:bg-[#163159] text-[#164B91] dark:text-[#3478F6] flex items-center justify-center">
+                <Calendar className="w-4 h-4" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-[#071426] dark:text-white">REPORTING PERIOD</h3>
+                <p className="text-xs text-[#5A6B82] dark:text-[#94A7C2]">
+                  Select any month and year. Date columns, weekdays, and heading automatically recalculate.
+                </p>
+              </div>
+            </div>
+            <span className="text-xs font-mono tabular-nums font-semibold text-[#164B91] dark:text-[#60A5FA]">
+              {monthlyCalendar.month === 2
+                ? monthlyCalendar.isLeap
+                  ? 'Gregorian Leap Year (29 Days)'
+                  : 'Non-Leap Year (28 Days)'
+                : `${monthlyCalendar.totalDays} Calendar Days`}
+            </span>
+          </div>
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 max-w-xl">
             <div>
-              <label htmlFor="select-month" className="block text-xs font-semibold text-slate-600 mb-1.5">
-                Reporting Month
+              <label htmlFor="select-month" className="block text-xs font-semibold text-[#071426] dark:text-[#DCE3EC] mb-1.5">
+                Month
               </label>
               <select
                 id="select-month"
                 value={selectedMonth}
-                onChange={(e) => setSelectedMonth(Number(e.target.value))}
-                className="w-full px-3.5 py-2.5 text-sm border border-[#C0C7D1] rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-[#123B78]/25 focus:border-[#123B78]"
+                onChange={(e) => resetCalendarOnPeriodChange(Number(e.target.value), selectedYear)}
+                className="w-full px-3.5 py-2.5 text-sm border border-[#DCE3EC] dark:border-[#1E3A63] rounded-xl bg-white dark:bg-[#071426] text-[#071426] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#3478F6]/30 focus:border-[#3478F6]"
               >
                 {MONTHS.map((m, idx) => (
                   <option key={m} value={idx + 1}>
@@ -1011,16 +1427,16 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
               </select>
             </div>
             <div>
-              <label htmlFor="select-year" className="block text-xs font-semibold text-slate-600 mb-1.5">
-                Reporting Year
+              <label htmlFor="select-year" className="block text-xs font-semibold text-[#071426] dark:text-[#DCE3EC] mb-1.5">
+                Year
               </label>
               <select
                 id="select-year"
                 value={selectedYear}
-                onChange={(e) => setSelectedYear(Number(e.target.value))}
-                className="w-full px-3.5 py-2.5 text-sm border border-[#C0C7D1] rounded-lg bg-white font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#123B78]/25 focus:border-[#123B78]"
+                onChange={(e) => resetCalendarOnPeriodChange(selectedMonth, Number(e.target.value))}
+                className="w-full px-3.5 py-2.5 text-sm border border-[#DCE3EC] dark:border-[#1E3A63] rounded-xl bg-white dark:bg-[#071426] text-[#071426] dark:text-white font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#3478F6]/30 focus:border-[#3478F6]"
               >
-                {[2024, 2025, 2026, 2027, 2028, 2029, 2030].map((yr) => (
+                {[2024, 2025, 2026, 2027, 2028, 2029, 2030, 2031, 2032].map((yr) => (
                   <option key={yr} value={yr}>
                     {yr}
                   </option>
@@ -1028,197 +1444,310 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
               </select>
             </div>
           </div>
+
+          {/* DYNAMIC CALENDAR PREVIEW */}
+          <div
+            aria-label="Dynamic Calendar Preview"
+            className="border border-[#DCE3EC] dark:border-[#1E3A63] rounded-xl bg-[#F5F7FC] dark:bg-[#071426] p-4 space-y-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-bold uppercase tracking-wide text-[#164B91] dark:text-[#60A5FA]">
+                DYNAMIC CALENDAR PREVIEW
+              </p>
+              <span className="text-xs font-semibold text-[#00B887] flex items-center gap-1.5">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>Calendar Status: Ready.</span>
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+              <div className="bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-lg px-3 py-2">
+                <p className="text-[#5A6B82] dark:text-[#94A7C2]">Selected Month</p>
+                <p
+                  id="dynamic-preview-month"
+                  className="font-bold text-[#071426] dark:text-white mt-0.5 text-sm"
+                >
+                  {monthlyCalendar.monthName} {monthlyCalendar.year}
+                </p>
+              </div>
+              <div className="bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-lg px-3 py-2">
+                <p className="text-[#5A6B82] dark:text-[#94A7C2]">Total Calendar Days</p>
+                <p
+                  id="dynamic-preview-days"
+                  className="font-bold text-[#164B91] dark:text-[#60A5FA] mt-0.5 text-sm font-mono tabular-nums"
+                >
+                  {monthlyCalendar.totalDays}
+                </p>
+              </div>
+              <div className="bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-lg px-3 py-2">
+                <p className="text-[#5A6B82] dark:text-[#94A7C2]">Date Columns</p>
+                <p
+                  id="dynamic-preview-columns"
+                  className="font-bold text-[#164B91] dark:text-[#60A5FA] mt-0.5 text-sm font-mono tabular-nums"
+                >
+                  {monthlyCalendar.totalDays}
+                </p>
+              </div>
+              <div className="bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-lg px-3 py-2">
+                <p className="text-[#5A6B82] dark:text-[#94A7C2]">Calendar Status</p>
+                <p
+                  id="dynamic-preview-status"
+                  className="font-bold text-[#00B887] mt-0.5 text-sm"
+                >
+                  Ready.
+                </p>
+              </div>
+            </div>
+
+            <div className="bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-lg p-2.5 overflow-x-auto">
+              <div
+                className="grid gap-1 min-w-[680px]"
+                style={{ gridTemplateColumns: `repeat(${monthlyCalendar.totalDays}, minmax(0, 1fr))` }}
+              >
+                {monthlyCalendar.days.map((col) => (
+                  <div
+                    key={col.day}
+                    className={`border rounded py-1 text-center ${
+                      col.isWeekend
+                        ? 'bg-[#F5F7FC] dark:bg-[#071426] border-[#DCE3EC] dark:border-[#1E3A63] text-[#5A6B82] dark:text-[#94A7C2]'
+                        : 'bg-white dark:bg-[#102644] border-[#DCE3EC] dark:border-[#1E3A63] text-[#071426] dark:text-white'
+                    }`}
+                  >
+                    <div className="text-[11px] font-bold font-mono tabular-nums leading-tight">
+                      {col.dayPadded}
+                    </div>
+                    <div className="text-[9px] uppercase tracking-tighter text-[#5A6B82] dark:text-[#7F97B8] leading-tight">
+                      {col.shortWeekday.slice(0, 2)}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
         </section>
 
-        {/* B. UPLOAD ATTENDANCE TEMPLATE */}
-        <section className="bg-white border border-[#C0C7D1]/80 rounded-xl p-6 space-y-4">
+        {/* SECTION B: PRIMARY TEMPLATE */}
+        <section className="bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-2xl p-6 space-y-4 shadow-[0_1px_2px_rgba(7,20,38,0.04)]">
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-            <div>
-              <h3 className="text-base font-bold text-[#172B4D]">
-                B. Upload Original Attendance Format
-              </h3>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Master PDF or image template (PDF, PNG, JPG, JPEG). Logos, borders, tables, and signatures are preserved intact.
-              </p>
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-lg bg-[#EBF1FA] dark:bg-[#163159] text-[#164B91] dark:text-[#3478F6] flex items-center justify-center">
+                <FileText className="w-4 h-4" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-[#071426] dark:text-white">PRIMARY TEMPLATE</h3>
+                <p className="text-xs text-[#5A6B82] dark:text-[#94A7C2]">
+                  Saved master attendance PDF loads automatically each month. Original logos, borders, and signatures remain untouched.
+                </p>
+              </div>
             </div>
-            <button
-              type="button"
-              onClick={handleLoadSampleTemplate}
-              className="px-3.5 py-2 text-xs font-semibold text-[#123B78] bg-[#EBF1FA] border border-[#123B78]/20 rounded-lg hover:bg-[#dce7f7] whitespace-nowrap self-start"
-            >
-              Load Sample Company PDF
-            </button>
+
+            <div className="flex flex-wrap items-center gap-2 self-start">
+              <button
+                type="button"
+                onClick={() => setTemplatePreviewModalOpen(true)}
+                disabled={!templatePreviews[templateLayout?.targetPageIndex ?? 0]}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#071426] dark:text-[#DCE3EC] bg-white dark:bg-[#071426] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-xl hover:bg-[#F5F7FC] dark:hover:bg-[#163159] disabled:opacity-50"
+              >
+                <Eye className="w-3.5 h-3.5 text-[#164B91] dark:text-[#60A5FA]" />
+                <span>Preview Template</span>
+              </button>
+              {onNavigate && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('templates')}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#164B91] dark:text-[#60A5FA] bg-[#EBF1FA] dark:bg-[#163159] border border-[#164B91]/20 dark:border-[#3478F6]/30 rounded-xl hover:bg-[#dce7f7] dark:hover:bg-[#1d3e70]"
+                >
+                  <span>Change via Template Management</span>
+                </button>
+              )}
+            </div>
           </div>
 
-          <input
-            ref={templateInputRef}
-            type="file"
-            accept=".pdf,.png,.jpg,.jpeg"
-            onChange={handleTemplateUpload}
-            className="hidden"
-            id="upload-original-template"
-          />
-
-          <div className="flex flex-col md:flex-row gap-4 items-start">
-            <button
-              type="button"
-              onClick={() => templateInputRef.current?.click()}
-              className="w-full md:w-72 border-2 border-dashed border-[#C0C7D1] hover:border-[#123B78] rounded-xl p-5 text-center transition-colors bg-[#F4F6FA]/60"
-            >
-              <Upload className="w-6 h-6 text-[#123B78] mx-auto mb-2" />
-              <p className="text-sm font-semibold text-[#172B4D]">
-                {templateLoading
-                  ? 'Inspecting PDF...'
-                  : templateFileName
-                    ? 'Replace Original Format'
-                    : 'Upload Original Attendance Format'}
-              </p>
-              <p className="text-xs text-slate-500 mt-1">Accepts PDF, PNG, JPG, JPEG</p>
-            </button>
-
-            {templateLayout && (
-              <div className="flex-1 w-full border border-[#C0C7D1]/80 rounded-xl p-4 bg-[#F4F6FA]/50 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <FileCheck2 className="w-4 h-4 text-[#059669] shrink-0" />
-                    <span className="text-sm font-semibold text-[#172B4D] truncate">
-                      {templateFileName}
-                    </span>
-                  </div>
-                  <span className="text-xs font-mono text-slate-600 shrink-0">
-                    {Math.round(templateLayout.pageWidth)}×{Math.round(templateLayout.pageHeight)} pt ({templateLayout.orientation})
-                  </span>
+          {templateLayout ? (
+            <div className="border border-[#DCE3EC] dark:border-[#1E3A63] rounded-xl p-4 bg-[#F5F7FC] dark:bg-[#071426] space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-xl p-3">
+                <div className="min-w-0">
+                  <p className="text-[#5A6B82] dark:text-[#94A7C2]">Saved Template Name</p>
+                  <p className="font-bold text-[#071426] dark:text-white mt-0.5 truncate">
+                    {activePrimaryTemplate?.name || templateFileName}
+                  </p>
+                  <p className="font-mono text-[11px] text-[#5A6B82] dark:text-[#94A7C2] truncate">{templateFileName}</p>
                 </div>
+                <div>
+                  <p className="text-[#5A6B82] dark:text-[#94A7C2]">Template Status</p>
+                  <p className="font-semibold text-[#00B887] mt-0.5 flex items-center gap-1.5">
+                    <FileCheck2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      {templateLoading
+                        ? 'Inspecting...'
+                        : 'Primary Master Active · Copy-Only Output'}
+                    </span>
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[#5A6B82] dark:text-[#94A7C2]">Page Count &amp; Dimensions</p>
+                  <p className="font-semibold text-[#071426] dark:text-white mt-0.5 font-mono tabular-nums">
+                    {templateLayout.pageCount} page(s) · {Math.round(templateLayout.pageWidth)}×
+                    {Math.round(templateLayout.pageHeight)} pt ({templateLayout.orientation})
+                  </p>
+                </div>
+              </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-xs">
-                  <div className="bg-white border border-[#C0C7D1]/60 rounded-lg p-2.5 flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <p className="text-slate-500">Location: (Customer)</p>
-                      <p
-                        className={`font-semibold mt-0.5 truncate ${
-                          templateLayout.locationField ? 'text-[#059669]' : 'text-amber-700'
-                        }`}
-                      >
-                        {templateLayout.locationField
-                          ? templateLayout.locationField.originalText || 'Ready'
-                          : 'Map required'}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => openFieldMapper('location')}
-                      className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-[#123B78] bg-[#EBF1FA] rounded hover:bg-[#dce7f7] shrink-0"
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
+                <div className="bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-xl p-2.5 flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="text-[#5A6B82] dark:text-[#94A7C2]">Location: (Customer)</p>
+                    <p
+                      className={`font-semibold mt-0.5 truncate ${
+                        templateLayout.locationField ? 'text-[#00B887]' : 'text-[#F59E0B]'
+                      }`}
                     >
-                      <Crosshair className="w-3 h-3" />
-                      <span>{templateLayout.locationField ? 'Adjust' : 'Map'}</span>
-                    </button>
-                  </div>
-
-                  <div className="bg-white border border-[#C0C7D1]/60 rounded-lg p-2.5 flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <p className="text-slate-500">Heading Month</p>
-                      <p
-                        className={`font-semibold mt-0.5 truncate ${
-                          templateLayout.monthField ? 'text-[#059669]' : 'text-amber-700'
-                        }`}
-                      >
-                        {templateLayout.monthField
-                          ? templateLayout.monthField.originalText || 'After MONTH OF'
-                          : 'Map required'}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => openFieldMapper('month')}
-                      className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-[#123B78] bg-[#EBF1FA] rounded hover:bg-[#dce7f7] shrink-0"
-                    >
-                      <Crosshair className="w-3 h-3" />
-                      <span>{templateLayout.monthField ? 'Adjust' : 'Map'}</span>
-                    </button>
-                  </div>
-
-                  <div className="bg-white border border-[#C0C7D1]/60 rounded-lg p-2.5 flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <p className="text-slate-500">Address Field</p>
-                      <p
-                        className={`font-semibold mt-0.5 truncate ${
-                          templateLayout.addressField ? 'text-[#059669]' : 'text-amber-700'
-                        }`}
-                      >
-                        {templateLayout.addressField
-                          ? templateLayout.addressField.originalText || 'Located cleanly'
-                          : 'Manual mapping required'}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      id="open-address-mapper-btn"
-                      onClick={() => openFieldMapper('address')}
-                      className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-[#123B78] bg-[#EBF1FA] rounded hover:bg-[#dce7f7] shrink-0"
-                    >
-                      <Crosshair className="w-3 h-3" />
-                      <span>{templateLayout.addressField ? 'Adjust' : 'Map'}</span>
-                    </button>
-                  </div>
-
-                  <div className="bg-white border border-[#C0C7D1]/60 rounded-lg p-2.5">
-                    <p className="text-slate-500">Calendar Columns</p>
-                    <p className="font-semibold text-[#059669] mt-0.5 font-mono tabular-nums">
-                      {templateLayout.dayCells.length} day cells mapped
+                      {templateLayout.locationField
+                        ? templateLayout.locationField.originalText || 'Ready'
+                        : 'Map required'}
                     </p>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => openFieldMapper('location')}
+                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-[#164B91] dark:text-[#60A5FA] bg-[#EBF1FA] dark:bg-[#163159] rounded hover:bg-[#dce7f7] shrink-0"
+                  >
+                    <Crosshair className="w-3 h-3" />
+                    <span>{templateLayout.locationField ? 'Adjust' : 'Map'}</span>
+                  </button>
                 </div>
 
-                {templateLayout.pageCount > 1 && templateBytes && (
-                  <div className="flex items-center gap-2 pt-1">
-                    <label htmlFor="target-page-select" className="text-xs font-semibold text-slate-600">
-                      Customer Page in PDF:
-                    </label>
-                    <select
-                      id="target-page-select"
-                      value={templateLayout.targetPageIndex}
-                      onChange={(e) => {
-                        setManualPageSelected(true);
-                        void inspectAndLoadTemplateBytes(
-                          templateBytes,
-                          templateFileName,
-                          Number(e.target.value)
-                        );
-                      }}
-                      className="px-2.5 py-1 text-xs border border-[#C0C7D1] rounded-md bg-white"
+                <div className="bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-xl p-2.5 flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="text-[#5A6B82] dark:text-[#94A7C2]">Heading Month</p>
+                    <p
+                      className={`font-semibold mt-0.5 truncate ${
+                        templateLayout.monthField ? 'text-[#00B887]' : 'text-[#F59E0B]'
+                      }`}
                     >
-                      {Array.from({ length: templateLayout.pageCount }, (_, i) => (
-                        <option key={i} value={i}>
-                          Page {i + 1} of {templateLayout.pageCount}
-                        </option>
-                      ))}
-                    </select>
+                      {templateLayout.monthField
+                        ? templateLayout.monthField.originalText || 'After MONTH OF'
+                        : 'Map required'}
+                    </p>
                   </div>
-                )}
+                  <button
+                    type="button"
+                    onClick={() => openFieldMapper('month')}
+                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-[#164B91] dark:text-[#60A5FA] bg-[#EBF1FA] dark:bg-[#163159] rounded hover:bg-[#dce7f7] shrink-0"
+                  >
+                    <Crosshair className="w-3 h-3" />
+                    <span>{templateLayout.monthField ? 'Adjust' : 'Map'}</span>
+                  </button>
+                </div>
 
-                {templateLayout.detectionWarnings.length > 0 && (
-                  <p className="text-xs text-amber-700">
-                    {templateLayout.detectionWarnings.join(' ')}
+                <div className="bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-xl p-2.5 flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="text-[#5A6B82] dark:text-[#94A7C2]">Address Field</p>
+                    <p
+                      className={`font-semibold mt-0.5 truncate ${
+                        templateLayout.addressField ? 'text-[#00B887]' : 'text-[#F59E0B]'
+                      }`}
+                    >
+                      {templateLayout.addressField
+                        ? templateLayout.addressField.originalText || 'Located cleanly'
+                        : 'Manual mapping required'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    id="open-address-mapper-btn"
+                    onClick={() => openFieldMapper('address')}
+                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-[#164B91] dark:text-[#60A5FA] bg-[#EBF1FA] dark:bg-[#163159] rounded hover:bg-[#dce7f7] shrink-0"
+                  >
+                    <Crosshair className="w-3 h-3" />
+                    <span>{templateLayout.addressField ? 'Adjust' : 'Map'}</span>
+                  </button>
+                </div>
+
+                <div className="bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-xl p-2.5">
+                  <p className="text-[#5A6B82] dark:text-[#94A7C2]">Template Calendar Grid</p>
+                  <p className="font-semibold text-[#00B887] mt-0.5 font-mono tabular-nums">
+                    {monthlyCalendar.totalDays} of {templateLayout.dayCells.length} cols active
                   </p>
-                )}
+                </div>
               </div>
-            )}
-          </div>
-          {templateError && <p className="text-sm text-red-600">{templateError}</p>}
+
+              {templateLayout.pageCount > 1 && templateBytes && (
+                <div className="flex items-center gap-2 pt-1">
+                  <label htmlFor="target-page-select" className="text-xs font-semibold text-[#5A6B82] dark:text-[#94A7C2]">
+                    Customer Page in PDF:
+                  </label>
+                  <select
+                    id="target-page-select"
+                    value={templateLayout.targetPageIndex}
+                    onChange={(e) => {
+                      setManualPageSelected(true);
+                      void inspectAndLoadTemplateBytes(
+                        templateBytes,
+                        templateFileName,
+                        Number(e.target.value),
+                        { skipSave: true, existingTemplateId: activePrimaryTemplate?.id }
+                      );
+                    }}
+                    className="px-2.5 py-1 text-xs border border-[#DCE3EC] dark:border-[#1E3A63] rounded-md bg-white dark:bg-[#0D1F38] text-[#071426] dark:text-white"
+                  >
+                    {Array.from({ length: templateLayout.pageCount }, (_, i) => (
+                      <option key={i} value={i}>
+                        Page {i + 1} of {templateLayout.pageCount}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {templateLayout.detectionWarnings.length > 0 && (
+                <p className="text-xs text-amber-800 dark:text-amber-300">
+                  {templateLayout.detectionWarnings.join(' ')}
+                </p>
+              )}
+            </div>
+          ) : (
+            <div className="border border-[#DCE3EC] dark:border-[#1E3A63] rounded-xl p-5 bg-[#F5F7FC] dark:bg-[#071426] flex flex-col sm:flex-row items-center justify-between gap-3">
+              <p className="text-xs text-[#5A6B82] dark:text-[#94A7C2]">
+                {templateLoading
+                  ? 'Automatically loading your saved Primary Attendance Template...'
+                  : 'Primary Attendance Template ready to initialize from Template Management.'}
+              </p>
+              <button
+                type="button"
+                onClick={handleLoadSampleTemplate}
+                className="px-3.5 py-2 text-xs font-semibold text-[#164B91] dark:text-[#60A5FA] bg-[#EBF1FA] dark:bg-[#163159] border border-[#164B91]/20 dark:border-[#3478F6]/30 rounded-lg hover:bg-[#dce7f7] whitespace-nowrap"
+              >
+                Load Master Company PDF
+              </button>
+            </div>
+          )}
+
+          {templateError && <p className="text-sm text-[#EF4444] font-medium">{templateError}</p>}
         </section>
 
-        {/* C. SELECT CUSTOMER / ENTER LOCATION */}
-        <section className="bg-white border border-[#C0C7D1]/80 rounded-xl p-6 space-y-4">
-          <h3 className="text-base font-bold text-[#172B4D]">
-            C. Select Customer / Enter Location
-          </h3>
+        {/* SECTION C: SELECT CUSTOMER LOCATION */}
+        <section className="bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-2xl p-6 space-y-4 shadow-[0_1px_2px_rgba(7,20,38,0.04)]">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-[#EBF1FA] dark:bg-[#163159] text-[#164B91] dark:text-[#3478F6] flex items-center justify-center">
+              <MapPin className="w-4 h-4" />
+            </div>
+            <div>
+              <h3 className="text-base font-bold text-[#071426] dark:text-white">
+                Section C. Select Customer Location
+              </h3>
+              <p className="text-xs text-[#5A6B82] dark:text-[#94A7C2]">
+                Search by customer name, branch name, or location to automatically retrieve the registered address.
+              </p>
+            </div>
+          </div>
 
           <div className="relative">
-            <label htmlFor="location-search-input" className="block text-xs font-semibold text-slate-600 mb-1.5">
-              Type or select a saved customer location (e.g. Ambattur Factory)
+            <label htmlFor="location-search-input" className="block text-xs font-semibold text-[#071426] dark:text-[#DCE3EC] mb-1.5">
+              Search Customer, Branch, or Location Name
             </label>
             <div className="relative">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <Search className="w-4 h-4 text-[#5A6B82] dark:text-[#94A7C2] absolute left-3.5 top-1/2 -translate-y-1/2" />
               <input
                 id="location-search-input"
                 type="text"
@@ -1231,13 +1760,13 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
                   setPdfGenError('');
                   setShowDropdown(true);
                 }}
-                placeholder="Search or enter branch / factory location..."
-                className="w-full pl-10 pr-4 py-2.5 text-sm border border-[#C0C7D1] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#123B78]/25 focus:border-[#123B78]"
+                placeholder="Search customer name or branch location (e.g. Ambattur Factory)..."
+                className="w-full pl-10 pr-4 py-2.5 text-sm border border-[#DCE3EC] dark:border-[#1E3A63] rounded-xl bg-white dark:bg-[#071426] text-[#071426] dark:text-white placeholder:text-[#5A6B82] dark:placeholder:text-[#7F97B8] focus:outline-none focus:ring-2 focus:ring-[#3478F6]/30 focus:border-[#3478F6]"
               />
             </div>
 
             {showDropdown && filteredDropdown.length > 0 && (
-              <div className="mt-1 border border-[#C0C7D1] rounded-lg bg-white shadow-lg max-h-56 overflow-y-auto divide-y divide-[#C0C7D1]/40">
+              <div className="mt-1 border border-[#DCE3EC] dark:border-[#1E3A63] rounded-xl bg-white dark:bg-[#0D1F38] shadow-xl max-h-56 overflow-y-auto divide-y divide-[#DCE3EC]/60 dark:divide-[#1E3A63]">
                 {filteredDropdown.map((c) => (
                   <button
                     key={c.id}
@@ -1249,16 +1778,16 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
                       setPdfGenError('');
                       setShowDropdown(false);
                     }}
-                    className="w-full px-4 py-2.5 text-left hover:bg-[#F4F6FA] transition-colors flex items-center justify-between gap-3"
+                    className="w-full px-4 py-2.5 text-left hover:bg-[#F5F7FC] dark:hover:bg-[#102644] transition-colors flex items-center justify-between gap-3"
                   >
-                    <div>
-                      <p className="text-sm font-semibold text-[#172B4D]">
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-[#071426] dark:text-white truncate">
                         {c.locationName}{' '}
-                        <span className="font-normal text-slate-500">· {c.customerName}</span>
+                        <span className="font-normal text-[#5A6B82] dark:text-[#94A7C2]">· {c.customerName}</span>
                       </p>
-                      <p className="text-xs text-slate-500 truncate">{c.fullAddress}</p>
+                      <p className="text-xs text-[#5A6B82] dark:text-[#94A7C2] truncate">{c.fullAddress}</p>
                     </div>
-                    <span className="text-xs font-mono text-slate-400 shrink-0">
+                    <span className="text-xs font-mono text-[#5A6B82] dark:text-[#94A7C2] shrink-0">
                       {c.customerCode || c.city}
                     </span>
                   </button>
@@ -1270,34 +1799,93 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
           {locationQuery.trim() && (
             <div className="pt-1">
               {effectiveCustomer ? (
-                <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div>
-                    <div className="flex items-center gap-2 text-xs font-semibold text-[#059669]">
-                      <CheckCircle2 className="w-4 h-4" />
-                      <span>Matched Registered Customer &amp; Address</span>
+                <div className="space-y-3">
+                  <div className="bg-emerald-50/70 dark:bg-emerald-950/30 border border-[#00B887]/40 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2 text-xs font-semibold text-[#00B887]">
+                        <CheckCircle2 className="w-4 h-4" />
+                        <span>Registered Customer Address Retrieved</span>
+                      </div>
+                      <p className="text-sm font-bold text-[#071426] dark:text-white">
+                        {effectiveCustomer.customerName} — {effectiveCustomer.locationName}
+                      </p>
+                      <p className="text-sm text-[#071426]/85 dark:text-[#DCE3EC]">{effectiveCustomer.fullAddress}</p>
                     </div>
-                    <p className="text-sm font-bold text-[#172B4D] mt-1">
-                      {effectiveCustomer.customerName} — {effectiveCustomer.locationName}
-                    </p>
-                    <p className="text-sm text-slate-700 mt-0.5">{effectiveCustomer.fullAddress}</p>
+                    <div className="flex flex-wrap items-center gap-2 self-start">
+                      <button
+                        type="button"
+                        onClick={() => void handleVerifySelectedSiteOnMaps()}
+                        disabled={mapsVerifyLoading}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#00B887] bg-white dark:bg-[#0D1F38] border border-emerald-300 dark:border-emerald-800/60 rounded-lg hover:bg-emerald-50 dark:hover:bg-emerald-950/50 disabled:opacity-50"
+                      >
+                        {mapsVerifyLoading ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <MapPin className="w-3.5 h-3.5" />
+                        )}
+                        <span>{mapsVerifyLoading ? 'Checking Maps...' : 'Verify on Google Maps'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedLocationId(null);
+                          setLocationQuery('');
+                          setAddressConfirmed(false);
+                          setMapsVerifyResult(null);
+                          setMapsVerifyError('');
+                          setPdfGenError('');
+                          setShowDropdown(true);
+                        }}
+                        className="px-3 py-1.5 text-xs font-semibold text-[#164B91] dark:text-[#60A5FA] bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-lg hover:bg-[#F5F7FC] dark:hover:bg-[#163159]"
+                      >
+                        Change Location
+                      </button>
+                    </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSelectedLocationId(null);
-                      setLocationQuery('');
-                      setAddressConfirmed(false);
-                      setPdfGenError('');
-                      setShowDropdown(true);
-                    }}
-                    className="text-xs font-medium text-slate-600 hover:text-[#172B4D] underline self-start"
-                  >
-                    Change
-                  </button>
+
+                  {mapsVerifyError && (
+                    <div
+                      role="alert"
+                      className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 p-3 text-xs text-red-900 dark:text-red-200 flex items-start gap-2"
+                    >
+                      <AlertCircle className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
+                      <span>{mapsVerifyError}</span>
+                    </div>
+                  )}
+
+                  {mapsVerifyResult && (
+                    <div className="rounded-xl border border-emerald-200 dark:border-emerald-800/60 bg-[#F5F7FC] dark:bg-[#071426] p-4 space-y-2">
+                      <div className="flex items-center gap-1.5 text-xs font-bold text-[#00B887]">
+                        <MapPin className="w-3.5 h-3.5" />
+                        <span>Google Maps Grounding Verification</span>
+                      </div>
+                      {mapsVerifyResult.summaryText && (
+                        <p className="text-xs text-[#071426] dark:text-[#DCE3EC] whitespace-pre-wrap leading-relaxed">
+                          {mapsVerifyResult.summaryText}
+                        </p>
+                      )}
+                      {mapsVerifyResult.places.length > 0 && (
+                        <div className="flex flex-wrap gap-2 pt-1">
+                          {mapsVerifyResult.places.map((place) => (
+                            <a
+                              key={place.uri}
+                              href={place.uri}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold text-[#164B91] dark:text-[#60A5FA] bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-md hover:bg-[#EBF1FA] dark:hover:bg-[#163159]"
+                            >
+                              <span>{place.title}</span>
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               ) : locationMatch.status === 'ambiguous' ? (
-                <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 space-y-2.5">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-amber-800">
+                <div className="bg-amber-50 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-800/60 rounded-xl p-4 space-y-2.5">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-amber-800 dark:text-amber-300">
                     <AlertTriangle className="w-4 h-4" />
                     <span>{locationMatch.message}</span>
                   </div>
@@ -1313,15 +1901,15 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
                           setPdfGenError('');
                           setShowDropdown(false);
                         }}
-                        className="w-full text-left p-2.5 bg-white border border-amber-200 rounded-lg hover:bg-[#F4F6FA] flex items-center justify-between gap-3"
+                        className="w-full text-left p-2.5 bg-white dark:bg-[#0D1F38] border border-amber-200 dark:border-amber-800/60 rounded-lg hover:bg-[#F5F7FC] dark:hover:bg-[#102644] flex items-center justify-between gap-3"
                       >
                         <div>
-                          <p className="text-sm font-semibold text-[#172B4D]">
+                          <p className="text-sm font-semibold text-[#071426] dark:text-white">
                             {cand.customer.customerName} — {cand.customer.locationName}
                           </p>
-                          <p className="text-xs text-slate-600">{cand.customer.fullAddress}</p>
+                          <p className="text-xs text-[#5A6B82] dark:text-[#94A7C2]">{cand.customer.fullAddress}</p>
                         </div>
-                        <span className="text-xs font-mono font-semibold text-[#123B78] shrink-0">
+                        <span className="text-xs font-mono font-semibold text-[#164B91] dark:text-[#60A5FA] shrink-0">
                           {Math.round(cand.score * 100)}% match
                         </span>
                       </button>
@@ -1329,14 +1917,12 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
                   </div>
                 </div>
               ) : (
-                <div className="bg-red-50 border border-red-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="bg-red-50 dark:bg-red-950/35 border border-red-200 dark:border-red-900/60 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="flex items-start gap-2.5">
-                    <AlertCircle className="w-4 h-4 text-red-600 mt-0.5 shrink-0" />
-                    <div>
-                      <p className="text-sm font-semibold text-red-900">
-                        Location not found in Customer Directory. Please add or select the correct location.
-                      </p>
-                    </div>
+                    <AlertCircle className="w-4 h-4 text-[#EF4444] mt-0.5 shrink-0" />
+                    <p className="text-sm font-semibold text-red-900 dark:text-red-200">
+                      Location not found in Customer Directory. Please add or select the correct location.
+                    </p>
                   </div>
                   <button
                     type="button"
@@ -1344,7 +1930,7 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
                       setNewLocName(locationQuery.trim());
                       setQuickAddOpen(true);
                     }}
-                    className="px-3.5 py-2 bg-[#123B78] text-white text-xs font-semibold rounded-lg hover:bg-[#0D2B59] whitespace-nowrap self-start"
+                    className="px-3.5 py-2 bg-[#164B91] text-white text-xs font-semibold rounded-lg hover:bg-[#0E356B] whitespace-nowrap self-start"
                   >
                     + Add to Directory
                   </button>
@@ -1356,15 +1942,15 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
           {quickAddOpen && (
             <form
               onSubmit={handleQuickAddCustomer}
-              className="border border-[#C0C7D1] rounded-xl p-4 bg-[#F4F6FA] space-y-3"
+              className="border border-[#DCE3EC] dark:border-[#1E3A63] rounded-xl p-4 bg-[#F5F7FC] dark:bg-[#071426] space-y-3"
             >
               <div className="flex items-center justify-between">
-                <h4 className="text-sm font-bold text-[#172B4D]">Save New Customer Location</h4>
+                <h4 className="text-sm font-bold text-[#071426] dark:text-white">Save New Customer Location</h4>
                 <button
                   type="button"
                   onClick={() => setQuickAddOpen(false)}
                   aria-label="Cancel quick add location"
-                  className="text-slate-500 hover:text-[#172B4D]"
+                  className="text-[#5A6B82] dark:text-[#94A7C2] hover:text-[#071426] dark:hover:text-white"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -1376,7 +1962,7 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
                   value={newCustName}
                   onChange={(e) => setNewCustName(e.target.value)}
                   placeholder="Customer Name *"
-                  className="px-3 py-2 text-sm bg-white border border-[#C0C7D1] rounded-lg"
+                  className="px-3 py-2 text-sm bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-lg text-[#071426] dark:text-white"
                 />
                 <input
                   type="text"
@@ -1384,7 +1970,7 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
                   value={newLocName}
                   onChange={(e) => setNewLocName(e.target.value)}
                   placeholder="Location Name *"
-                  className="px-3 py-2 text-sm bg-white border border-[#C0C7D1] rounded-lg"
+                  className="px-3 py-2 text-sm bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-lg text-[#071426] dark:text-white"
                 />
                 <input
                   type="text"
@@ -1392,14 +1978,14 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
                   value={newFullAddr}
                   onChange={(e) => setNewFullAddr(e.target.value)}
                   placeholder="Full Registered Address *"
-                  className="sm:col-span-2 px-3 py-2 text-sm bg-white border border-[#C0C7D1] rounded-lg"
+                  className="sm:col-span-2 px-3 py-2 text-sm bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-lg text-[#071426] dark:text-white"
                 />
                 <input
                   type="text"
                   value={newCity}
                   onChange={(e) => setNewCity(e.target.value)}
                   placeholder="City"
-                  className="px-3 py-2 text-sm bg-white border border-[#C0C7D1] rounded-lg"
+                  className="px-3 py-2 text-sm bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-lg text-[#071426] dark:text-white"
                 />
                 <div className="grid grid-cols-2 gap-2">
                   <input
@@ -1407,21 +1993,21 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
                     value={newState}
                     onChange={(e) => setNewState(e.target.value)}
                     placeholder="State"
-                    className="px-3 py-2 text-sm bg-white border border-[#C0C7D1] rounded-lg"
+                    className="px-3 py-2 text-sm bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-lg text-[#071426] dark:text-white"
                   />
                   <input
                     type="text"
                     value={newPin}
                     onChange={(e) => setNewPin(e.target.value)}
                     placeholder="PIN Code"
-                    className="px-3 py-2 text-sm bg-white border border-[#C0C7D1] rounded-lg"
+                    className="px-3 py-2 text-sm bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-lg text-[#071426] dark:text-white"
                   />
                 </div>
               </div>
               <div className="flex justify-end">
                 <button
                   type="submit"
-                  className="px-4 py-2 bg-[#059669] text-white text-xs font-semibold rounded-lg hover:bg-emerald-700"
+                  className="px-4 py-2 bg-[#00B887] text-white text-xs font-semibold rounded-lg hover:bg-[#009970]"
                 >
                   Save &amp; Select Location
                 </button>
@@ -1430,19 +2016,26 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
           )}
         </section>
 
-        {/* D. UPLOAD HANDWRITTEN JOB CARDS */}
-        <section className="bg-white border border-[#C0C7D1]/80 rounded-xl p-6 space-y-4">
+        {/* SECTION D: UPLOAD MONTHLY JOB CARDS */}
+        <section className="bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-2xl p-6 space-y-4 shadow-[0_1px_2px_rgba(7,20,38,0.04)]">
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-            <div>
-              <h3 className="text-base font-bold text-[#172B4D]">D. Upload Monthly Job Cards</h3>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Upload handwritten pest-control job cards (PDF, PNG, JPG, JPEG). Multiple files supported with automatic duplicate detection.
-              </p>
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-lg bg-[#EBF1FA] dark:bg-[#163159] text-[#164B91] dark:text-[#3478F6] flex items-center justify-center">
+                <Upload className="w-4 h-4" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-[#071426] dark:text-white">
+                  Section D. Upload Monthly Job Cards
+                </h3>
+                <p className="text-xs text-[#5A6B82] dark:text-[#94A7C2]">
+                  Upload multiple handwritten pest-control job cards (PDF, PNG, JPG, JPEG). Duplicate files are filtered automatically.
+                </p>
+              </div>
             </div>
             <button
               type="button"
               onClick={handleProceedManualEntry}
-              className="text-xs font-semibold text-[#123B78] hover:underline whitespace-nowrap self-start"
+              className="text-xs font-semibold text-[#164B91] dark:text-[#60A5FA] hover:underline whitespace-nowrap self-start"
             >
               Proceed with manual date entry →
             </button>
@@ -1460,18 +2053,39 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
 
           <button
             type="button"
+            onDragOver={(e) => {
+              e.preventDefault();
+              setJobCardDragOver(true);
+            }}
+            onDragLeave={() => setJobCardDragOver(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setJobCardDragOver(false);
+              const dropped = Array.from(e.dataTransfer.files ?? []);
+              if (dropped.length > 0) void processJobCardFiles(dropped);
+            }}
             onClick={() => jobCardInputRef.current?.click()}
-            className="w-full border-2 border-dashed border-[#C0C7D1] hover:border-[#123B78] rounded-xl p-6 text-center transition-colors bg-[#F4F6FA]/60"
+            className={`w-full border-2 border-dashed rounded-xl p-6 text-center transition-colors ${
+              jobCardDragOver
+                ? 'border-[#00B887] bg-emerald-50/70 dark:bg-emerald-950/35'
+                : 'border-[#DCE3EC] dark:border-[#1E3A63] hover:border-[#3478F6] bg-[#F5F7FC] dark:bg-[#071426]'
+            }`}
           >
-            <Upload className="w-6 h-6 text-[#123B78] mx-auto mb-2" />
-            <p className="text-sm font-semibold text-[#172B4D]">Upload Monthly Job Cards</p>
-            <p className="text-xs text-slate-500 mt-1">
-              Select one or multiple job card scans or PDFs
+            <Upload className="w-6 h-6 text-[#164B91] dark:text-[#3478F6] mx-auto mb-2" />
+            <p className="text-sm font-semibold text-[#071426] dark:text-white">
+              {jobCards.length > 0
+                ? 'ADD MORE JOB CARDS · Drop files or click to append'
+                : 'Drag & drop job cards here, or click to upload'}
+            </p>
+            <p className="text-xs text-[#5A6B82] dark:text-[#94A7C2] mt-1 font-mono tabular-nums">
+              {jobCards.length > 0
+                ? `${jobCards.length} file(s) queued for extraction`
+                : 'Multiple PDF or image files supported'}
             </p>
           </button>
 
           {jobCardNotice && (
-            <p className="text-xs text-amber-700 font-medium">{jobCardNotice}</p>
+            <p className="text-xs text-amber-800 dark:text-amber-300 font-medium">{jobCardNotice}</p>
           )}
 
           {jobCards.length > 0 && (
@@ -1479,7 +2093,7 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
               {jobCards.map((jc) => (
                 <div
                   key={jc.id}
-                  className="border border-[#C0C7D1] rounded-lg p-3 flex items-center justify-between gap-3 bg-white"
+                  className="border border-[#DCE3EC] dark:border-[#1E3A63] rounded-xl p-3 flex items-center justify-between gap-3 bg-[#F5F7FC] dark:bg-[#071426]"
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
                     {jc.mimeType.startsWith('image/') ? (
@@ -1487,17 +2101,17 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
                         src={jc.dataUrl}
                         alt={jc.fileName}
                         referrerPolicy="no-referrer"
-                        className="w-10 h-10 rounded object-cover border border-[#C0C7D1]/60 shrink-0"
+                        className="w-10 h-10 rounded-lg object-cover border border-[#DCE3EC] dark:border-[#1E3A63] shrink-0"
                       />
                     ) : (
-                      <div className="w-10 h-10 rounded bg-[#EBF1FA] flex items-center justify-center shrink-0">
-                        <FileText className="w-5 h-5 text-[#123B78]" />
+                      <div className="w-10 h-10 rounded-lg bg-[#EBF1FA] dark:bg-[#163159] flex items-center justify-center shrink-0">
+                        <FileText className="w-5 h-5 text-[#164B91] dark:text-[#60A5FA]" />
                       </div>
                     )}
                     <div className="min-w-0">
-                      <p className="text-xs font-semibold text-[#172B4D] truncate">{jc.fileName}</p>
-                      <p className="text-xs text-slate-500 font-mono">
-                        {Math.round(jc.sizeBytes / 1024)} KB
+                      <p className="text-xs font-semibold text-[#071426] dark:text-white truncate">{jc.fileName}</p>
+                      <p className="text-xs text-[#5A6B82] dark:text-[#94A7C2] font-mono tabular-nums">
+                        {Math.max(1, Math.round(jc.sizeBytes / 1024))} KB
                       </p>
                     </div>
                   </div>
@@ -1505,7 +2119,7 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
                     type="button"
                     onClick={() => setJobCards((prev) => prev.filter((item) => item.id !== jc.id))}
                     aria-label={`Remove ${jc.fileName}`}
-                    className="p-1.5 text-slate-500 hover:text-red-600 rounded-md"
+                    className="p-1.5 text-[#5A6B82] dark:text-[#94A7C2] hover:text-[#EF4444] rounded-md"
                   >
                     <Trash2 className="w-4 h-4" />
                   </button>
@@ -1515,21 +2129,172 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
           )}
         </section>
 
-        {/* E. PREPARE ATTENDANCE REPORT */}
-        <section className="bg-white border border-[#C0C7D1]/80 rounded-xl p-6 space-y-4">
+        {/* REAL-TIME 8-STAGE AI PROCESSING PIPELINE PANEL */}
+        {(processing || completedDocNames.length > 0 || extractionError) && (() => {
+          const readStage = pipelineStages[0];
+          const extractStage = pipelineStages[1];
+          const matchStage = pipelineStages[2];
+          const addressStage = pipelineStages[3];
+          const calStage = pipelineStages[4];
+          const monthStage = pipelineStages[5];
+          const valStage = pipelineStages[6];
+
+          const eightStages = [
+            {
+              id: '01',
+              title: '01. DOCUMENT RECOGNITION',
+              status: readStage?.status ?? 'pending',
+              detail: readStage?.detail,
+            },
+            {
+              id: '02',
+              title: '02. HANDWRITING INTERPRETATION',
+              status:
+                extractStage?.status === 'completed'
+                  ? 'completed'
+                  : extractStage?.status === 'error'
+                    ? 'error'
+                    : readStage?.status === 'processing' || extractStage?.status === 'processing'
+                      ? 'processing'
+                      : 'pending',
+              detail:
+                extractStage?.status === 'completed'
+                  ? 'Handwritten markings parsed'
+                  : processing
+                    ? 'Analyzing ink strokes & date entries'
+                    : undefined,
+            },
+            {
+              id: '03',
+              title: '03. DATE EXTRACTION',
+              status: extractStage?.status ?? 'pending',
+              detail: extractStage?.detail,
+            },
+            {
+              id: '04',
+              title: '04. CUSTOMER IDENTIFICATION',
+              status: matchStage?.status ?? 'pending',
+              detail: matchStage?.detail,
+            },
+            {
+              id: '05',
+              title: '05. LOCATION VERIFICATION',
+              status: addressStage?.status ?? 'pending',
+              detail: addressStage?.detail,
+            },
+            {
+              id: '06',
+              title: '06. CALENDAR ALIGNMENT',
+              status: calStage?.status ?? 'pending',
+              detail: calStage?.detail,
+            },
+            {
+              id: '07',
+              title: '07. TEMPLATE FORMATTING',
+              status: monthStage?.status ?? 'pending',
+              detail: monthStage?.detail,
+            },
+            {
+              id: '08',
+              title: '08. FINAL QUALITY VALIDATION',
+              status: valStage?.status ?? 'pending',
+              detail: valStage?.detail,
+            },
+          ] as const;
+
+          const doneCount = eightStages.filter((s) => s.status === 'completed').length;
+          const pct = Math.max(
+            processing ? 12 : 0,
+            Math.round((doneCount / eightStages.length) * 100)
+          );
+
+          return (
+            <section
+              aria-label="AI Processing Pipeline"
+              className="bg-white dark:bg-[#0D1F38] border border-[#164B91]/30 dark:border-[#3478F6]/35 rounded-2xl p-6 space-y-4 shadow-[0_1px_2px_rgba(7,20,38,0.05)]"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-[#DCE3EC] dark:border-[#1E3A63] pb-3">
+                <div>
+                  <h3 className="text-sm font-bold text-[#071426] dark:text-white tracking-tight">
+                    {processing
+                      ? 'SHARP AI IS PROCESSING YOUR DOCUMENTS.'
+                      : 'Live Attendance Processing Status'}
+                  </h3>
+                  <p className="text-xs text-[#5A6B82] dark:text-[#94A7C2] mt-0.5">
+                    {processing ? progressText : 'Real-time extraction & template validation progress'}
+                  </p>
+                </div>
+                {totalDocsInRun > 0 && (
+                  <div className="flex items-center gap-3 text-xs font-mono tabular-nums">
+                    <span className="text-[#00B887] font-semibold">
+                      {completedDocNames.length} completed
+                    </span>
+                    <span className="text-[#5A6B82] dark:text-[#7F97B8]">·</span>
+                    <span className="text-[#164B91] dark:text-[#60A5FA] font-semibold">
+                      {Math.max(0, totalDocsInRun - completedDocNames.length)} pending
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="h-1.5 w-full rounded-full bg-[#F5F7FC] dark:bg-[#071426] overflow-hidden">
+                <div
+                  className="h-full bg-gradient-to-r from-[#164B91] via-[#3478F6] to-[#00B887] transition-all duration-300"
+                  style={{ width: `${pct}%` }}
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                {eightStages.map((step) => {
+                  const badgeCls =
+                    step.status === 'completed'
+                      ? 'border-[#00B887]/40 bg-emerald-50/70 dark:bg-emerald-950/35 text-[#00B887]'
+                      : step.status === 'processing'
+                        ? 'border-[#3478F6]/50 bg-[#EBF1FA] dark:bg-[#163159] text-[#164B91] dark:text-[#60A5FA]'
+                        : step.status === 'error'
+                          ? 'border-[#EF4444]/40 bg-red-50 dark:bg-red-950/40 text-[#EF4444]'
+                          : 'border-[#DCE3EC] dark:border-[#1E3A63] bg-[#F5F7FC] dark:bg-[#071426] text-[#5A6B82] dark:text-[#94A7C2]';
+
+                  return (
+                    <div key={step.id} className={`rounded-xl border p-3 transition-colors ${badgeCls}`}>
+                      <div className="flex items-center gap-2 text-[11px] font-bold tracking-wide">
+                        {step.status === 'completed' ? (
+                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                        ) : step.status === 'processing' ? (
+                          <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
+                        ) : step.status === 'error' ? (
+                          <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                        ) : (
+                          <span className="w-2 h-2 rounded-full bg-[#DCE3EC] dark:bg-[#1E3A63] shrink-0" />
+                        )}
+                        <span className="truncate">{step.title}</span>
+                      </div>
+                      {step.detail && (
+                        <p className="text-[11px] opacity-85 mt-1 truncate">{step.detail}</p>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          );
+        })()}
+
+        {/* SECTION E: PRIMARY ACTION */}
+        <section className="bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-2xl p-6 space-y-4 shadow-[0_1px_2px_rgba(7,20,38,0.04)]">
           {extractionError && (
             <div
               role="alert"
               className={`rounded-xl border p-4 flex items-start gap-3 ${
                 extractionIsQuota
-                  ? 'bg-amber-50 border-amber-300 text-amber-950'
-                  : 'bg-red-50 border-red-200 text-red-900'
+                  ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700/70 text-amber-950 dark:text-amber-200'
+                  : 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900/60 text-red-900 dark:text-red-200'
               }`}
             >
               {extractionIsQuota ? (
-                <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+                <AlertTriangle className="w-5 h-5 text-[#F59E0B] shrink-0 mt-0.5" />
               ) : (
-                <AlertCircle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+                <AlertCircle className="w-5 h-5 text-[#EF4444] shrink-0 mt-0.5" />
               )}
               <div className="min-w-0 flex-1 space-y-1">
                 <p className="text-sm font-bold">
@@ -1542,13 +2307,12 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
 
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
             <div className="min-w-0">
-              {progressText ? (
-                <p className="text-sm text-[#123B78] font-medium">{progressText}</p>
-              ) : (
-                <p className="text-sm text-slate-600">
-                  Ready to extract present dates, verify month &amp; address, and prepare the original-format PDF.
-                </p>
-              )}
+              <p className="text-sm font-semibold text-[#071426] dark:text-white">
+                AI-assisted extraction with original-format PDF preservation.
+              </p>
+              <p className="text-xs text-[#5A6B82] dark:text-[#94A7C2] mt-0.5">
+                All extracted dates are reviewed before updating the master attendance sheet.
+              </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-3 shrink-0">
@@ -1557,7 +2321,7 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
                   type="button"
                   onClick={handleProceedManualEntry}
                   disabled={processing}
-                  className="inline-flex items-center gap-2 px-5 py-3.5 text-sm font-bold text-white bg-[#059669] rounded-lg hover:bg-emerald-700 transition-colors whitespace-nowrap"
+                  className="inline-flex items-center gap-2 px-5 py-3.5 text-sm font-bold text-[#164B91] dark:text-[#60A5FA] bg-[#EBF1FA] dark:bg-[#163159] border border-[#164B91]/25 dark:border-[#3478F6]/35 rounded-xl hover:bg-[#dce7f7] transition-colors whitespace-nowrap"
                 >
                   <Eye className="w-4 h-4" />
                   <span>Review Cards &amp; Enter Dates Manually</span>
@@ -1569,7 +2333,7 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
                   type="button"
                   onClick={() => handlePrepareAttendanceReport(true)}
                   disabled={processing}
-                  className="inline-flex items-center gap-1.5 px-4 py-3 text-sm font-semibold text-[#123B78] border border-[#123B78] rounded-lg hover:bg-[#EBF1FA] whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 px-4 py-3 text-sm font-semibold text-[#164B91] dark:text-[#60A5FA] border border-[#164B91] dark:border-[#3478F6] rounded-xl hover:bg-[#EBF1FA] dark:hover:bg-[#163159] whitespace-nowrap"
                 >
                   <RefreshCw className="w-4 h-4" />
                   <span>Retry Failed</span>
@@ -1580,8 +2344,13 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
                 type="button"
                 onClick={() => handlePrepareAttendanceReport(false)}
                 disabled={processing}
-                className="inline-flex items-center justify-center gap-2 px-6 py-3.5 bg-[#123B78] text-white text-sm font-bold rounded-lg hover:bg-[#0D2B59] disabled:opacity-60 transition-colors whitespace-nowrap"
+                className="inline-flex items-center justify-center gap-2.5 px-7 py-3.5 bg-[#00B887] text-white text-sm font-bold rounded-xl hover:bg-[#009970] disabled:opacity-60 transition-all shadow-sm whitespace-nowrap"
               >
+                {processing ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Sparkles className="w-4 h-4" />
+                )}
                 <span>{processing ? 'PROCESSING JOB CARDS...' : 'PREPARE ATTENDANCE REPORT'}</span>
                 <ArrowRight className="w-4 h-4" />
               </button>
@@ -1589,125 +2358,147 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
           </div>
         </section>
         {addressMapperModal}
+        <PdfPreviewModal
+          open={templatePreviewModalOpen}
+          onClose={() => setTemplatePreviewModalOpen(false)}
+          title={activePrimaryTemplate?.name || templateFileName || 'Primary Master Template'}
+          subtitle={`Primary Master Template · Read-Only Preview (${templateLayout?.pageCount ?? 1} page)`}
+          fileName={templateFileName || 'PRIMARY_TEMPLATE.pdf'}
+          pdfBytes={templateBytes}
+          fallbackImageDataUrl={templatePreviews[templateLayout?.targetPageIndex ?? 0] ?? null}
+        />
       </div>
     );
   }
 
   // =========================================================================
-  // STAGE 2: SIMPLE VERIFICATION SCREEN
+  // STAGE 2: ATTENDANCE VERIFICATION INTERFACE
   // =========================================================================
   if (stage === 'verify' && effectiveCustomer) {
     const confirmedCount = getUniqueConfirmedDays(dateRecords, selectedMonth, selectedYear).length;
     const unverifiedCount = dateRecords.filter((r) => r.status === 'Requires Verification').length;
 
     return (
-      <div className="max-w-5xl space-y-6">
-        <div className="bg-white border border-[#C0C7D1]/80 rounded-xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div className="max-w-5xl space-y-5 animate-view-enter">
+        <div className="bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-2xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-[0_1px_2px_rgba(7,20,38,0.04)]">
           <div>
-            <p className="text-xs font-semibold uppercase tracking-wide text-[#059669]">
-              Step 2 · Verification Before Final PDF Generation
+            <p className="text-xs font-semibold uppercase tracking-wide text-[#00B887]">
+              Attendance Verification · Original PDF Preservation
             </p>
-            <h2 className="text-xl font-bold text-[#172B4D] mt-1">
-              Verify Attendance Details &amp; Present Dates
+            <h2 className="text-xl sm:text-2xl font-bold text-[#071426] dark:text-white mt-1">
+              Review Attendance Information
             </h2>
           </div>
           <button
             type="button"
             onClick={() => setStage('input')}
-            className="px-4 py-2 text-xs font-semibold text-[#172B4D] border border-[#C0C7D1] rounded-lg hover:bg-[#F4F6FA] self-start"
+            className="px-4 py-2 text-xs font-semibold text-[#071426] dark:text-[#DCE3EC] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-xl hover:bg-[#F5F7FC] dark:hover:bg-[#163159] self-start"
           >
-            ← Back to Inputs
+            ← Back to Setup
           </button>
         </div>
+
+        {stageStepBar}
 
         {/* Pre-Generation 3-Field Preview & Confirmation */}
         <section
           aria-label="Pre-Generation Address Preview"
-          className="bg-white border-2 border-[#123B78]/25 rounded-xl p-6 space-y-4"
+          className="bg-white dark:bg-[#0D1F38] border border-[#164B91]/25 dark:border-[#3478F6]/35 rounded-2xl p-6 space-y-4 shadow-[0_1px_2px_rgba(7,20,38,0.04)]"
         >
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[#C0C7D1]/60 pb-3">
-            <div>
-              <p className="text-xs font-bold uppercase tracking-wide text-[#123B78]">
-                Pre-Generation PDF Replacement Preview
-              </p>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Single source of truth from Customer &amp; Location Directory (Location ID:{' '}
-                <span className="font-mono text-[#172B4D]">
-                  {validatedMapping?.locationId ?? effectiveCustomer.id}
-                </span>
-                )
-              </p>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[#DCE3EC] dark:border-[#1E3A63] pb-3">
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-lg bg-[#EBF1FA] dark:bg-[#163159] text-[#164B91] dark:text-[#3478F6] flex items-center justify-center">
+                <Building2 className="w-4 h-4" />
+              </div>
+              <div>
+                <p className="text-xs font-bold uppercase tracking-wide text-[#164B91] dark:text-[#60A5FA]">
+                  Customer, Reporting Period &amp; Address Verification
+                </p>
+                <p className="text-xs text-[#5A6B82] dark:text-[#94A7C2] mt-0.5">
+                  Location ID:{' '}
+                  <span className="font-mono text-[#071426] dark:text-white">
+                    {validatedMapping?.locationId ?? effectiveCustomer.id}
+                  </span>
+                </p>
+              </div>
             </div>
             <button
               type="button"
               id="stage2-map-address-btn"
               onClick={() => openFieldMapper('address')}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#123B78] bg-[#EBF1FA] border border-[#123B78]/20 rounded-lg hover:bg-[#dce7f7] self-start"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#164B91] dark:text-[#60A5FA] bg-[#EBF1FA] dark:bg-[#163159] border border-[#164B91]/20 dark:border-[#3478F6]/35 rounded-lg hover:bg-[#dce7f7] self-start"
             >
               <Crosshair className="w-3.5 h-3.5" />
               <span>Map / Adjust PDF Field Boxes</span>
             </button>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-4 text-sm">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 text-sm">
             <div>
-              <p className="text-xs font-bold uppercase tracking-wide text-slate-500">
-                LOCATION: (CUSTOMER NAME)
+              <p className="text-xs font-semibold uppercase tracking-wide text-[#5A6B82] dark:text-[#94A7C2]">
+                Customer Name
               </p>
-              <p id="preview-location-customer" className="font-bold text-[#172B4D] mt-0.5">
+              <p id="preview-location-customer" className="font-bold text-[#071426] dark:text-white mt-0.5">
                 {validatedMapping?.customerName ?? effectiveCustomer.customerName}
               </p>
-              <p className="text-[11px] text-slate-500 mt-0.5">
-                Prints after &quot;Location:&quot;
-              </p>
+              <p className="text-[11px] text-[#5A6B82] dark:text-[#7F97B8] mt-0.5">Prints after &quot;Location:&quot;</p>
             </div>
             <div>
-              <p className="text-xs font-bold uppercase tracking-wide text-slate-500">
-                HEADING (AFTER MONTH OF):
+              <p className="text-xs font-semibold uppercase tracking-wide text-[#5A6B82] dark:text-[#94A7C2]">
+                Selected Location
               </p>
-              <p id="preview-heading-month" className="font-bold text-[#123B78] mt-0.5">
-                {MONTHS[selectedMonth - 1].toUpperCase()} {selectedYear}
-              </p>
-              <p className="text-[11px] text-slate-500 mt-0.5">Same line, original font</p>
-            </div>
-            <div>
-              <p className="text-xs font-bold uppercase tracking-wide text-slate-500">
-                SELECTED LOCATION:
-              </p>
-              <p className="font-bold text-[#059669] mt-0.5">
+              <p className="font-bold text-[#00B887] mt-0.5">
                 {validatedMapping?.locationName ?? effectiveCustomer.locationName}
               </p>
-              <p className="text-[11px] text-slate-500 mt-0.5">Appended to saved address</p>
+              <p className="text-[11px] text-[#5A6B82] dark:text-[#7F97B8] mt-0.5">Appended to address</p>
+            </div>
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-wide text-[#5A6B82] dark:text-[#94A7C2]">
+                Reporting Month
+              </p>
+              <p id="preview-heading-month" className="font-bold text-[#164B91] dark:text-[#60A5FA] mt-0.5">
+                {MONTHS[selectedMonth - 1]}
+              </p>
+              <p className="text-[11px] text-[#5A6B82] dark:text-[#7F97B8] mt-0.5">Heading MONTH OF</p>
+            </div>
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-wide text-[#5A6B82] dark:text-[#94A7C2]">
+                Reporting Year
+              </p>
+              <p className="font-bold text-[#164B91] dark:text-[#60A5FA] mt-0.5 font-mono tabular-nums">
+                {selectedYear}
+              </p>
+              <p className="text-[11px] text-[#5A6B82] dark:text-[#7F97B8] mt-0.5">Same heading line</p>
             </div>
             <div>
               <label
                 htmlFor="verify-employee-name"
-                className="block text-xs font-bold uppercase tracking-wide text-slate-500 mb-1"
+                className="block text-xs font-semibold uppercase tracking-wide text-[#5A6B82] dark:text-[#94A7C2] mb-1"
               >
-                EMPLOYEE / PCO:
+                Employee Name
               </label>
               <input
                 id="verify-employee-name"
                 type="text"
                 value={employeeName}
                 onChange={(e) => setEmployeeName(e.target.value)}
-                className="w-full px-3 py-1.5 text-sm border border-[#C0C7D1] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#123B78]/25"
+                className="w-full px-3 py-1.5 text-sm border border-[#DCE3EC] dark:border-[#1E3A63] rounded-lg bg-white dark:bg-[#071426] text-[#071426] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#3478F6]/30"
               />
             </div>
           </div>
 
-          <div className="bg-[#F4F6FA] border border-[#C0C7D1]/70 rounded-lg p-3.5 space-y-2">
-            <p className="text-xs font-bold uppercase tracking-wide text-slate-500">
-              ADDRESS TO BE PRINTED (DIRECTORY ADDRESS + LOCATION NAME):
+          <div className="bg-[#F5F7FC] dark:bg-[#071426] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-xl p-3.5 space-y-1.5">
+            <p className="text-xs font-bold uppercase tracking-wide text-[#5A6B82] dark:text-[#94A7C2]">
+              Registered Address (with Selected Location Name):
             </p>
             <p
               id="preview-address-to-print"
-              className="text-sm font-semibold text-[#172B4D] break-words"
+              className="text-sm font-semibold text-[#071426] dark:text-white break-words"
             >
               {validatedMapping?.pdfAddress ?? effectiveCustomer.fullAddress}
             </p>
             {templateLayout?.addressField?.originalText && (
-              <p className="text-xs text-slate-500">
+              <p className="text-xs text-[#5A6B82] dark:text-[#94A7C2]">
                 Replaces template text:{' '}
                 <span className="font-mono line-through">
                   {templateLayout.addressField.originalText}
@@ -1719,7 +2510,7 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
           {(!templateLayout?.locationField ||
             !templateLayout?.monthField ||
             !templateLayout?.addressField) && (
-            <div className="bg-amber-50 border border-amber-300 rounded-lg p-3 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
+            <div className="bg-amber-50 dark:bg-amber-950/35 border border-amber-300 dark:border-amber-700/70 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 dark:text-amber-200">
               <span>
                 One or more required PDF coordinates need manual mapping before generating:{' '}
                 {!templateLayout?.locationField && <strong>Location: (Customer Name)</strong>}{' '}
@@ -1737,7 +2528,7 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
                         : 'address'
                   )
                 }
-                className="px-3 py-1 bg-[#123B78] text-white font-semibold rounded"
+                className="px-3 py-1 bg-[#164B91] text-white font-semibold rounded"
               >
                 Map Missing Field
               </button>
@@ -1753,22 +2544,22 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
                 setAddressConfirmed(e.target.checked);
                 if (e.target.checked) setPdfGenError('');
               }}
-              className="mt-0.5 w-4 h-4 accent-[#059669] rounded border-[#C0C7D1]"
+              className="mt-0.5 w-4 h-4 accent-[#00B887] rounded border-[#DCE3EC] dark:border-[#1E3A63]"
             />
-            <span className="text-xs font-semibold text-[#172B4D]">
+            <span className="text-xs font-semibold text-[#071426] dark:text-[#DCE3EC]">
               I confirm: (1) Customer Name prints after &quot;Location:&quot;, (2) Month &amp; Year print after &quot;MONTH OF&quot; on the same line, and (3) Registered Address ends with the selected Location Name.
             </span>
           </label>
         </section>
 
         {/* Extracted Present Dates Table */}
-        <div className="bg-white border border-[#C0C7D1]/80 rounded-xl overflow-hidden">
-          <div className="px-6 py-4 border-b border-[#C0C7D1]/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-2xl overflow-hidden shadow-[0_1px_2px_rgba(7,20,38,0.04)]">
+          <div className="px-6 py-4 border-b border-[#DCE3EC] dark:border-[#1E3A63] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
-              <h3 className="text-base font-bold text-[#172B4D]">EXTRACTED PRESENT DATES</h3>
-              <p className="text-xs text-slate-500 mt-0.5">
-                {confirmedCount} confirmed date(s) will be marked with &quot;P&quot; ·{' '}
-                {unverifiedCount > 0 ? `${unverifiedCount} require manual review` : 'All dates verified'}
+              <h3 className="text-base font-bold text-[#071426] dark:text-white">Verified Present Dates</h3>
+              <p className="text-xs text-[#5A6B82] dark:text-[#94A7C2] mt-0.5">
+                {confirmedCount} verified date(s) will be marked with &quot;P&quot; ·{' '}
+                {unverifiedCount > 0 ? `${unverifiedCount} require manual review` : 'All entries verified'}
               </p>
             </div>
 
@@ -1777,7 +2568,7 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setEvidenceDoc(jobCards[0])}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#172B4D] border border-[#C0C7D1] rounded-lg hover:bg-[#F4F6FA]"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#071426] dark:text-[#DCE3EC] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-lg hover:bg-[#F5F7FC] dark:hover:bg-[#163159]"
                 >
                   <Eye className="w-3.5 h-3.5" />
                   <span>View Handwritten Evidence</span>
@@ -1785,9 +2576,22 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
               )}
               <button
                 type="button"
+                onClick={handleScoreAttendanceReadiness}
+                disabled={decisionLoading}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#00B887] bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-800/60 rounded-lg hover:bg-emerald-100 disabled:opacity-50"
+              >
+                {decisionLoading ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Gauge className="w-3.5 h-3.5" />
+                )}
+                <span>{decisionLoading ? 'Scoring...' : 'Score Sign-Off Readiness'}</span>
+              </button>
+              <button
+                type="button"
                 onClick={handleRunDeepReconciliation}
                 disabled={reconcileLoading}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#123B78] bg-[#EBF1FA] border border-[#123B78]/20 rounded-lg hover:bg-[#dce7f7]"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#164B91] dark:text-[#60A5FA] bg-[#EBF1FA] dark:bg-[#163159] border border-[#164B91]/20 dark:border-[#3478F6]/35 rounded-lg hover:bg-[#dce7f7]"
               >
                 <Sparkles className="w-3.5 h-3.5" />
                 <span>{reconcileLoading ? 'Auditing...' : 'Run Deep Verification Audit'}</span>
@@ -1795,22 +2599,66 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
             </div>
           </div>
 
+          {decisionError && (
+            <div
+              role="alert"
+              className="px-6 py-3 bg-red-50 dark:bg-red-950/40 border-b border-red-200 dark:border-red-900/60 text-xs text-red-900 dark:text-red-200 flex items-start gap-2"
+            >
+              <AlertCircle className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
+              <span>{decisionError}</span>
+            </div>
+          )}
+
+          {decisionReport && (
+            <div className="px-6 py-4 bg-[#F5F7FC] dark:bg-[#071426] border-b border-[#DCE3EC] dark:border-[#1E3A63] space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-bold uppercase tracking-wide text-[#164B91] dark:text-[#60A5FA]">
+                  Calibrated Sign-Off Decision Score
+                </span>
+                <span className="text-xs font-mono font-bold text-[#00B887]">
+                  Readiness: {decisionReport.readinessScore.normalizedPercent}% (
+                  {Math.round(decisionReport.readinessScore.confidence * 100)}% confidence)
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                <div className="bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-lg p-3">
+                  <p className="text-[#5A6B82] dark:text-[#94A7C2]">Period &amp; Duplicate Consistency</p>
+                  <p className="font-mono font-bold text-[#071426] dark:text-white text-sm mt-0.5">
+                    {Math.round(decisionReport.periodConsistent.probability * 100)}%
+                  </p>
+                </div>
+                <div className="bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-lg p-3">
+                  <p className="text-[#5A6B82] dark:text-[#94A7C2]">Recommended Routing</p>
+                  <p className="font-semibold text-[#164B91] dark:text-[#60A5FA] text-sm mt-0.5 capitalize">
+                    {decisionReport.recommendedAction.choice.replace(/_/g, ' ')}
+                  </p>
+                </div>
+                <div className="bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-lg p-3">
+                  <p className="text-[#5A6B82] dark:text-[#94A7C2]">Rubric Assessment</p>
+                  <p className="font-semibold text-[#071426] dark:text-white mt-0.5">
+                    {decisionReport.readinessScore.topLevelLabel || 'Scored'}
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
+
           {reconcileNote && (
-            <div className="px-6 py-3 bg-[#F4F6FA] border-b border-[#C0C7D1]/50 text-xs text-[#172B4D] whitespace-pre-wrap">
+            <div className="px-6 py-3 bg-[#F5F7FC] dark:bg-[#071426] border-b border-[#DCE3EC] dark:border-[#1E3A63] text-xs text-[#071426] dark:text-[#DCE3EC] whitespace-pre-wrap">
               {reconcileNote}
             </div>
           )}
 
           {jobCards.length > 0 && dateRecords.length === 0 && (
-            <div className="px-6 py-3 bg-[#EBF1FA] border-b border-[#123B78]/20 text-xs text-[#123B78] flex flex-wrap items-center justify-between gap-2">
+            <div className="px-6 py-3 bg-[#EBF1FA] dark:bg-[#163159] border-b border-[#164B91]/20 dark:border-[#3478F6]/30 text-xs text-[#164B91] dark:text-[#DCE3EC] flex flex-wrap items-center justify-between gap-2">
               <span>
                 Your {jobCards.length} uploaded job card(s) are available for side-by-side review. Open{' '}
-                <strong>View Handwritten Evidence</strong> to read service dates and add them below.
+                <strong>View Handwritten Evidence</strong> to inspect service dates and add them below.
               </span>
               <button
                 type="button"
                 onClick={() => setEvidenceDoc(jobCards[0])}
-                className="font-semibold underline hover:text-[#0D2B59]"
+                className="font-semibold underline hover:text-[#0E356B] dark:hover:text-white"
               >
                 Open Card Preview
               </button>
@@ -1820,79 +2668,102 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="bg-[#F4F6FA] text-xs font-semibold text-slate-600 border-b border-[#C0C7D1]/60">
+                <tr className="bg-[#F5F7FC] dark:bg-[#071426] text-xs font-semibold text-[#5A6B82] dark:text-[#94A7C2] border-b border-[#DCE3EC] dark:border-[#1E3A63]">
                   <th className="py-3 px-4">Serial Number</th>
-                  <th className="py-3 px-4">Date</th>
+                  <th className="py-3 px-4">Service Date</th>
                   <th className="py-3 px-4">Weekday</th>
-                  <th className="py-3 px-4">Source Card</th>
-                  <th className="py-3 px-4">Status</th>
-                  <th className="py-3 px-4 text-right">Adjust</th>
+                  <th className="py-3 px-4">Extraction Confidence</th>
+                  <th className="py-3 px-4">Verification Status</th>
+                  <th className="py-3 px-4 text-right">Actions</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#C0C7D1]/40 text-sm">
+              <tbody className="divide-y divide-[#DCE3EC]/60 dark:divide-[#1E3A63] text-sm">
                 {dateRecords.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="py-8 text-center text-slate-500">
-                      No dates added yet. Add present dates below before generating the attendance PDF.
+                    <td colSpan={6} className="py-8 text-center text-[#5A6B82] dark:text-[#94A7C2]">
+                      No service dates added yet. Add present dates below before generating the attendance report.
                     </td>
                   </tr>
                 ) : (
-                  dateRecords.map((rec, index) => (
-                    <tr key={rec.id} className="hover:bg-[#F4F6FA]/60">
-                      <td className="py-3 px-4 font-mono tabular-nums font-semibold text-[#172B4D]">
-                        {index + 1}
-                      </td>
-                      <td className="py-3 px-4">
-                        <div className="flex items-center gap-2">
-                          <input
-                            type="date"
-                            aria-label={`Edit date ${index + 1}`}
-                            value={rec.isoDate}
-                            onChange={(e) => handleUpdateRecordDate(rec.id, e.target.value)}
-                            className="px-2 py-1 text-xs font-mono border border-[#C0C7D1] rounded bg-white"
-                          />
-                          <span className="text-xs font-medium text-slate-600">
-                            ({rec.displayDate})
-                          </span>
-                        </div>
-                      </td>
-                      <td className="py-3 px-4 text-slate-700">{rec.weekday}</td>
-                      <td className="py-3 px-4 text-xs text-slate-500">
-                        {rec.sourceDocument} (p.{rec.pageNumber})
-                      </td>
-                      <td className="py-3 px-4">
-                        <button
-                          type="button"
-                          onClick={() => handleToggleRecordStatus(rec.id)}
-                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold ${
-                            rec.status === 'Confirmed'
-                              ? 'bg-emerald-50 text-[#059669] border border-emerald-200'
-                              : 'bg-amber-50 text-amber-800 border border-amber-200'
-                          }`}
-                        >
-                          {rec.status === 'Confirmed' ? (
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                          ) : (
-                            <AlertTriangle className="w-3.5 h-3.5" />
+                  dateRecords.map((rec, index) => {
+                    const isInvalid = !rec.inSelectedMonth || rec.isDuplicate;
+                    const isVerified = rec.status === 'Confirmed' && !isInvalid;
+
+                    const badgeStyle = isInvalid
+                      ? 'bg-red-50 dark:bg-red-950/40 text-[#EF4444] border-red-200 dark:border-red-900/60'
+                      : isVerified
+                        ? 'bg-emerald-50 dark:bg-emerald-950/40 text-[#00B887] border-emerald-200 dark:border-emerald-800/60'
+                        : 'bg-amber-50 dark:bg-amber-950/40 text-[#F59E0B] border-amber-200 dark:border-amber-800/60';
+
+                    const badgeLabel = isInvalid
+                      ? 'Invalid entry'
+                      : isVerified
+                        ? 'Verified'
+                        : 'Manual verification required';
+
+                    return (
+                      <tr key={rec.id} className="hover:bg-[#F5F7FC]/70 dark:hover:bg-[#102644]">
+                        <td className="py-3 px-4 font-mono tabular-nums font-semibold text-[#071426] dark:text-white">
+                          {String(index + 1).padStart(2, '0')}
+                        </td>
+                        <td className="py-3 px-4">
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="date"
+                              aria-label={`Edit date ${index + 1}`}
+                              value={rec.isoDate}
+                              onChange={(e) => handleUpdateRecordDate(rec.id, e.target.value)}
+                              className="px-2 py-1 text-xs font-mono border border-[#DCE3EC] dark:border-[#1E3A63] rounded bg-white dark:bg-[#071426] text-[#071426] dark:text-white"
+                            />
+                            <span className="text-xs font-medium text-[#5A6B82] dark:text-[#94A7C2] whitespace-nowrap">
+                              ({rec.displayDate})
+                            </span>
+                          </div>
+                        </td>
+                        <td className="py-3 px-4 text-[#071426] dark:text-[#DCE3EC] whitespace-nowrap">{rec.weekday}</td>
+                        <td className="py-3 px-4">
+                          <div className="text-xs font-mono tabular-nums text-[#071426] dark:text-white">
+                            {rec.sourceDocument === 'Manual Entry'
+                              ? '100% (Manual)'
+                              : `${Math.round((rec.confidence || 0) * 100)}%`}
+                          </div>
+                          <div className="text-[11px] text-[#5A6B82] dark:text-[#94A7C2] truncate max-w-[160px]">
+                            {rec.sourceDocument} (p.{rec.pageNumber})
+                          </div>
+                        </td>
+                        <td className="py-3 px-4">
+                          <button
+                            type="button"
+                            onClick={() => handleToggleRecordStatus(rec.id)}
+                            title="Click to toggle verification status"
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-semibold ${badgeStyle}`}
+                          >
+                            {isInvalid ? (
+                              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                            ) : isVerified ? (
+                              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                            ) : (
+                              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                            )}
+                            <span>{badgeLabel}</span>
+                          </button>
+                          {rec.notes && (
+                            <p className="text-xs text-[#5A6B82] dark:text-[#94A7C2] mt-1">{rec.notes}</p>
                           )}
-                          <span>{rec.status}</span>
-                        </button>
-                        {rec.notes && (
-                          <p className="text-xs text-slate-500 mt-1">{rec.notes}</p>
-                        )}
-                      </td>
-                      <td className="py-3 px-4 text-right">
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveRecord(rec.id)}
-                          aria-label={`Remove date ${rec.displayDate}`}
-                          className="p-1.5 text-slate-500 hover:text-red-600 rounded-md"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </td>
-                    </tr>
-                  ))
+                        </td>
+                        <td className="py-3 px-4 text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveRecord(rec.id)}
+                            aria-label={`Remove date ${rec.displayDate}`}
+                            className="p-1.5 text-[#5A6B82] dark:text-[#94A7C2] hover:text-[#EF4444] rounded-md"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -1901,31 +2772,33 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
           {pdfGenError && (
             <div
               role="alert"
-              className="mx-6 my-3 rounded-lg border border-red-300 bg-red-50 p-3.5 flex items-start gap-2.5 text-red-900"
+              className="mx-6 my-3 rounded-xl border border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 p-3.5 flex items-start gap-2.5 text-red-900 dark:text-red-200"
             >
-              <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+              <AlertCircle className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
               <p className="text-xs font-bold leading-relaxed">{pdfGenError}</p>
             </div>
           )}
 
-          {/* Add Missing Date Bar */}
-          <div className="px-6 py-4 bg-[#F4F6FA] border-t border-[#C0C7D1]/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <label htmlFor="manual-date-input" className="text-xs font-semibold text-[#172B4D]">
+          {/* Add Missing Date Bar & Approve CTA */}
+          <div className="px-6 py-4 bg-[#F5F7FC] dark:bg-[#071426] border-t border-[#DCE3EC] dark:border-[#1E3A63] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <label htmlFor="manual-date-input" className="text-xs font-semibold text-[#071426] dark:text-[#DCE3EC]">
                 Add Missing Date:
               </label>
               <input
                 id="manual-date-input"
                 type="date"
+                min={formatIsoDate(1, selectedMonth, selectedYear)}
+                max={formatIsoDate(monthlyCalendar.totalDays, selectedMonth, selectedYear)}
                 value={newManualDate}
                 onChange={(e) => setNewManualDate(e.target.value)}
-                className="px-3 py-1.5 text-sm border border-[#C0C7D1] rounded-lg bg-white font-mono"
+                className="px-3 py-1.5 text-sm border border-[#DCE3EC] dark:border-[#1E3A63] rounded-lg bg-white dark:bg-[#0D1F38] text-[#071426] dark:text-white font-mono"
               />
               <button
                 type="button"
                 onClick={handleAddManualDate}
                 disabled={!newManualDate}
-                className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-[#123B78] bg-white border border-[#C0C7D1] rounded-lg hover:bg-[#EBF1FA] disabled:opacity-50"
+                className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-[#164B91] dark:text-[#60A5FA] bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-lg hover:bg-[#EBF1FA] dark:hover:bg-[#163159] disabled:opacity-50"
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span>Add Date</span>
@@ -1936,26 +2809,30 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
               type="button"
               onClick={handleApproveAndGeneratePdf}
               disabled={generatingPdf || confirmedCount === 0}
-              className="inline-flex items-center justify-center gap-2 px-6 py-3 bg-[#059669] text-white text-sm font-bold rounded-lg hover:bg-emerald-700 disabled:opacity-50 transition-colors whitespace-nowrap"
+              className="inline-flex items-center justify-center gap-2 px-6 py-3 bg-[#00B887] text-white text-sm font-bold rounded-xl hover:bg-[#009970] disabled:opacity-50 transition-all shadow-sm whitespace-nowrap"
             >
-              <CheckCircle2 className="w-4 h-4" />
-              <span>{generatingPdf ? 'GENERATING ORIGINAL PDF...' : 'APPROVE & GENERATE PDF'}</span>
+              {generatingPdf ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4" />
+              )}
+              <span>{generatingPdf ? 'GENERATING ORIGINAL PDF...' : 'APPROVE & GENERATE REPORT'}</span>
             </button>
           </div>
         </div>
 
         {/* Handwritten Evidence Drawer */}
         {evidenceDoc && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#172B4D]/60">
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#071426]/65 backdrop-blur-[2px]">
             <div
               role="dialog"
               aria-modal="true"
               aria-label="Handwritten job card evidence"
-              className="bg-white border border-[#C0C7D1] rounded-xl max-w-3xl w-full p-6 shadow-xl max-h-[90vh] flex flex-col"
+              className="bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-2xl max-w-3xl w-full p-6 shadow-2xl max-h-[90vh] flex flex-col"
             >
-              <div className="flex items-center justify-between pb-3 border-b border-[#C0C7D1]/50">
+              <div className="flex items-center justify-between pb-3 border-b border-[#DCE3EC] dark:border-[#1E3A63]">
                 <div className="flex items-center gap-2">
-                  <h4 className="text-sm font-bold text-[#172B4D]">
+                  <h4 className="text-sm font-bold text-[#071426] dark:text-white">
                     Handwritten Job Card Evidence
                   </h4>
                   <select
@@ -1965,7 +2842,7 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
                       const next = jobCards.find((j) => j.id === e.target.value);
                       if (next) setEvidenceDoc(next);
                     }}
-                    className="px-2 py-1 text-xs border border-[#C0C7D1] rounded"
+                    className="px-2 py-1 text-xs border border-[#DCE3EC] dark:border-[#1E3A63] rounded bg-white dark:bg-[#071426] text-[#071426] dark:text-white"
                   >
                     {jobCards.map((j) => (
                       <option key={j.id} value={j.id}>
@@ -1978,21 +2855,21 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
                   type="button"
                   onClick={() => setEvidenceDoc(null)}
                   aria-label="Close evidence viewer"
-                  className="p-1.5 text-slate-500 hover:text-[#172B4D]"
+                  className="p-1.5 text-[#5A6B82] dark:text-[#94A7C2] hover:text-[#071426] dark:hover:text-white"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
-              <div className="mt-4 flex-1 overflow-auto bg-[#F4F6FA] rounded-lg p-4 flex items-center justify-center">
+              <div className="mt-4 flex-1 overflow-auto bg-[#F5F7FC] dark:bg-[#071426] rounded-xl p-4 flex items-center justify-center">
                 {evidenceDoc.mimeType.startsWith('image/') ? (
                   <img
                     src={evidenceDoc.dataUrl}
                     alt={evidenceDoc.fileName}
                     referrerPolicy="no-referrer"
-                    className="max-w-full rounded border border-[#C0C7D1]"
+                    className="max-w-full rounded border border-[#DCE3EC] dark:border-[#1E3A63]"
                   />
                 ) : (
-                  <p className="text-sm text-slate-600">
+                  <p className="text-sm text-[#5A6B82] dark:text-[#94A7C2]">
                     PDF Job Card uploaded: {evidenceDoc.fileName}
                   </p>
                 )}
@@ -2009,17 +2886,19 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
   // STAGE 3: FINAL DOWNLOAD & PDF QUALITY CONTROL SCREEN
   // =========================================================================
   return (
-    <div className="max-w-5xl space-y-6">
-      <div className="bg-white border border-emerald-300 rounded-xl p-5 sm:p-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
+    <div className="max-w-5xl space-y-5 animate-view-enter">
+      {stageStepBar}
+
+      <div className="bg-white dark:bg-[#0D1F38] border border-[#00B887]/45 rounded-2xl p-5 sm:p-6 flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-[0_1px_2px_rgba(7,20,38,0.04)]">
         <div className="flex items-start gap-3 min-w-0">
-          <div className="w-10 h-10 rounded-full bg-emerald-50 text-[#059669] flex items-center justify-center shrink-0">
-            <CheckCircle2 className="w-6 h-6" />
+          <div className="w-10 h-10 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 text-[#00B887] flex items-center justify-center shrink-0">
+            <ShieldCheck className="w-6 h-6" />
           </div>
           <div className="min-w-0 flex-1">
-            <h2 className="text-lg sm:text-xl font-bold text-[#172B4D] break-words">
-              ATTENDANCE REPORT GENERATED SUCCESSFULLY.
+            <h2 className="text-lg sm:text-xl font-bold text-[#071426] dark:text-white break-words">
+              ATTENDANCE REPORT GENERATED SUCCESSFULLY
             </h2>
-            <p className="text-xs sm:text-sm text-slate-600 mt-1 font-mono break-all">
+            <p className="text-xs sm:text-sm text-[#5A6B82] dark:text-[#94A7C2] mt-1 font-mono break-all">
               {generatedReport?.filename}
             </p>
           </div>
@@ -2028,38 +2907,38 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
 
       {generatedReport && qualityReport && (
         <>
-          <div className="bg-white border border-[#C0C7D1]/80 rounded-xl p-6 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4 text-sm">
+          <div className="bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-2xl p-6 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4 text-sm shadow-[0_1px_2px_rgba(7,20,38,0.04)]">
             <div>
-              <p className="text-xs text-slate-500">Customer Name</p>
-              <p className="font-semibold text-[#172B4D] mt-0.5">{generatedReport.customerName}</p>
+              <p className="text-xs text-[#5A6B82] dark:text-[#94A7C2]">Customer Name</p>
+              <p className="font-semibold text-[#071426] dark:text-white mt-0.5">{generatedReport.customerName}</p>
             </div>
             <div>
-              <p className="text-xs text-slate-500">Location</p>
-              <p className="font-semibold text-[#123B78] mt-0.5">{generatedReport.locationName}</p>
+              <p className="text-xs text-[#5A6B82] dark:text-[#94A7C2]">Location</p>
+              <p className="font-semibold text-[#164B91] dark:text-[#60A5FA] mt-0.5">{generatedReport.locationName}</p>
             </div>
             <div>
-              <p className="text-xs text-slate-500">Month</p>
-              <p className="font-semibold text-[#172B4D] mt-0.5">{generatedReport.month}</p>
+              <p className="text-xs text-[#5A6B82] dark:text-[#94A7C2]">Month</p>
+              <p className="font-semibold text-[#071426] dark:text-white mt-0.5">{generatedReport.month}</p>
             </div>
             <div>
-              <p className="text-xs text-slate-500">Year</p>
-              <p className="font-semibold text-[#172B4D] mt-0.5 font-mono tabular-nums">
+              <p className="text-xs text-[#5A6B82] dark:text-[#94A7C2]">Year</p>
+              <p className="font-semibold text-[#071426] dark:text-white mt-0.5 font-mono tabular-nums">
                 {generatedReport.year}
               </p>
             </div>
             <div>
-              <p className="text-xs text-slate-500">Total Present Dates</p>
-              <p className="font-bold text-[#059669] mt-0.5 font-mono tabular-nums">
+              <p className="text-xs text-[#5A6B82] dark:text-[#94A7C2]">Total Present Dates</p>
+              <p className="font-bold text-[#00B887] mt-0.5 font-mono tabular-nums">
                 {generatedReport.presentDatesCount}
               </p>
             </div>
             <div>
-              <p className="text-xs text-slate-500">PDF Validation Status</p>
+              <p className="text-xs text-[#5A6B82] dark:text-[#94A7C2]">PDF Validation Status</p>
               <p
                 className={`font-bold mt-0.5 ${
                   generatedReport.validationStatus === 'Passed'
-                    ? 'text-[#059669]'
-                    : 'text-amber-700'
+                    ? 'text-[#00B887]'
+                    : 'text-[#F59E0B]'
                 }`}
               >
                 {generatedReport.validationStatus}
@@ -2067,21 +2946,20 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
             </div>
           </div>
 
-          {/* Action Buttons */}
           <div className="flex flex-wrap items-center gap-3">
             <button
               type="button"
               onClick={() => setPreviewModalOpen(true)}
-              className="inline-flex items-center gap-2 px-5 py-3 text-sm font-semibold text-[#172B4D] bg-white border border-[#C0C7D1] rounded-lg hover:bg-[#F4F6FA]"
+              className="inline-flex items-center gap-2 px-5 py-3 text-sm font-semibold text-[#071426] dark:text-[#DCE3EC] bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-xl hover:bg-[#F5F7FC] dark:hover:bg-[#163159]"
             >
-              <Eye className="w-4 h-4 text-[#123B78]" />
+              <Eye className="w-4 h-4 text-[#164B91] dark:text-[#60A5FA]" />
               <span>PREVIEW REPORT</span>
             </button>
 
             <button
               type="button"
               onClick={handleDownloadGeneratedPdf}
-              className="inline-flex items-center gap-2 px-6 py-3 text-sm font-bold text-white bg-[#123B78] rounded-lg hover:bg-[#0D2B59]"
+              className="inline-flex items-center gap-2 px-6 py-3 text-sm font-bold text-white bg-[#164B91] rounded-xl hover:bg-[#0E356B]"
             >
               <Download className="w-4 h-4" />
               <span>DOWNLOAD PDF</span>
@@ -2090,47 +2968,46 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
             <button
               type="button"
               onClick={handleResetWorkflow}
-              className="inline-flex items-center gap-2 px-5 py-3 text-sm font-semibold text-[#059669] bg-emerald-50 border border-emerald-200 rounded-lg hover:bg-emerald-100"
+              className="inline-flex items-center gap-2 px-5 py-3 text-sm font-semibold text-[#00B887] bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/60 rounded-xl hover:bg-emerald-100 dark:hover:bg-emerald-950/60"
             >
               <RotateCcw className="w-4 h-4" />
               <span>PREPARE ANOTHER ATTENDANCE REPORT</span>
             </button>
           </div>
 
-          {/* Quality Control Comparison & Checklist */}
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-            <div className="bg-white border border-[#C0C7D1]/80 rounded-xl p-5 space-y-3">
-              <h3 className="text-sm font-bold text-[#172B4D]">PDF Quality Control Checks</h3>
-              <div className="divide-y divide-[#C0C7D1]/40">
+            <div className="bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-2xl p-5 space-y-3 shadow-[0_1px_2px_rgba(7,20,38,0.04)]">
+              <h3 className="text-sm font-bold text-[#071426] dark:text-white">PDF Quality Control Checks</h3>
+              <div className="divide-y divide-[#DCE3EC]/60 dark:divide-[#1E3A63]">
                 {qualityReport.checks.map((chk) => (
                   <div key={chk.id} className="py-2.5 flex items-start gap-2.5">
                     {chk.passed ? (
-                      <CheckCircle2 className="w-4 h-4 text-[#059669] shrink-0 mt-0.5" />
+                      <CheckCircle2 className="w-4 h-4 text-[#00B887] shrink-0 mt-0.5" />
                     ) : (
-                      <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                      <AlertTriangle className="w-4 h-4 text-[#F59E0B] shrink-0 mt-0.5" />
                     )}
                     <div>
-                      <p className="text-xs font-semibold text-[#172B4D]">{chk.label}</p>
-                      <p className="text-xs text-slate-500 mt-0.5">{chk.detail}</p>
+                      <p className="text-xs font-semibold text-[#071426] dark:text-white">{chk.label}</p>
+                      <p className="text-xs text-[#5A6B82] dark:text-[#94A7C2] mt-0.5">{chk.detail}</p>
                     </div>
                   </div>
                 ))}
               </div>
             </div>
 
-            <div className="lg:col-span-2 bg-white border border-[#C0C7D1]/80 rounded-xl p-5 space-y-3">
+            <div className="lg:col-span-2 bg-white dark:bg-[#0D1F38] border border-[#DCE3EC] dark:border-[#1E3A63] rounded-2xl p-5 space-y-3 shadow-[0_1px_2px_rgba(7,20,38,0.04)]">
               <div className="flex items-center justify-between gap-2">
-                <h3 className="text-sm font-bold text-[#172B4D]">
+                <h3 className="text-sm font-bold text-[#071426] dark:text-white">
                   Original vs. Generated PDF Comparison
                 </h3>
-                <div className="flex items-center gap-1 p-1 bg-[#F4F6FA] rounded-lg">
+                <div className="flex items-center gap-1 p-1 bg-[#F5F7FC] dark:bg-[#071426] rounded-lg">
                   <button
                     type="button"
                     onClick={() => setCompareTab('generated')}
-                    className={`px-3 py-1 text-xs font-semibold rounded-md ${
+                    className={`px-3 py-1 text-xs font-semibold rounded-md transition-colors ${
                       compareTab === 'generated'
-                        ? 'bg-white text-[#123B78] shadow-sm'
-                        : 'text-slate-600'
+                        ? 'bg-white dark:bg-[#0D1F38] text-[#164B91] dark:text-[#60A5FA] shadow-sm'
+                        : 'text-[#5A6B82] dark:text-[#94A7C2]'
                     }`}
                   >
                     Generated PDF
@@ -2138,10 +3015,10 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
                   <button
                     type="button"
                     onClick={() => setCompareTab('original')}
-                    className={`px-3 py-1 text-xs font-semibold rounded-md ${
+                    className={`px-3 py-1 text-xs font-semibold rounded-md transition-colors ${
                       compareTab === 'original'
-                        ? 'bg-white text-[#123B78] shadow-sm'
-                        : 'text-slate-600'
+                        ? 'bg-white dark:bg-[#0D1F38] text-[#164B91] dark:text-[#60A5FA] shadow-sm'
+                        : 'text-[#5A6B82] dark:text-[#94A7C2]'
                     }`}
                   >
                     Original Template
@@ -2149,13 +3026,13 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
                 </div>
               </div>
 
-              <div className="bg-[#F4F6FA] rounded-lg p-3 border border-[#C0C7D1]/60 flex items-center justify-center">
+              <div className="bg-[#F5F7FC] dark:bg-[#071426] rounded-xl p-3 border border-[#DCE3EC] dark:border-[#1E3A63] flex items-center justify-center">
                 {compareTab === 'generated' && generatedPreviewImg ? (
                   <img
                     src={generatedPreviewImg}
                     alt="Generated Attendance PDF Preview"
                     referrerPolicy="no-referrer"
-                    className="max-w-full rounded border border-[#C0C7D1] bg-white"
+                    className="max-w-full rounded border border-[#DCE3EC] dark:border-[#1E3A63] bg-white"
                   />
                 ) : compareTab === 'original' &&
                   templatePreviews[templateLayout?.targetPageIndex ?? 0] ? (
@@ -2163,10 +3040,10 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
                     src={templatePreviews[templateLayout?.targetPageIndex ?? 0]}
                     alt="Original Master Attendance PDF Preview"
                     referrerPolicy="no-referrer"
-                    className="max-w-full rounded border border-[#C0C7D1] bg-white"
+                    className="max-w-full rounded border border-[#DCE3EC] dark:border-[#1E3A63] bg-white"
                   />
                 ) : (
-                  <p className="text-xs text-slate-500 py-8">Preview image unavailable.</p>
+                  <p className="text-xs text-[#5A6B82] dark:text-[#94A7C2] py-8">Preview image unavailable.</p>
                 )}
               </div>
             </div>
@@ -2174,36 +3051,20 @@ export const PrepareAttendanceView: React.FC<PrepareAttendanceViewProps> = ({
         </>
       )}
 
-      {previewModalOpen && generatedPreviewImg && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#172B4D]/60">
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="Full attendance report preview"
-            className="bg-white border border-[#C0C7D1] rounded-xl max-w-5xl w-full p-6 shadow-xl max-h-[92vh] flex flex-col"
-          >
-            <div className="flex items-center justify-between pb-3 border-b border-[#C0C7D1]/50">
-              <h3 className="text-sm font-bold text-[#172B4D]">{generatedReport?.filename}</h3>
-              <button
-                type="button"
-                onClick={() => setPreviewModalOpen(false)}
-                aria-label="Close full report preview"
-                className="p-1.5 text-slate-500 hover:text-[#172B4D]"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="mt-4 flex-1 overflow-auto bg-[#F4F6FA] rounded-lg p-4 flex items-center justify-center">
-              <img
-                src={generatedPreviewImg}
-                alt="Generated Attendance Report Full Preview"
-                referrerPolicy="no-referrer"
-                className="max-w-full rounded border border-[#C0C7D1] bg-white"
-              />
-            </div>
-          </div>
-        </div>
-      )}
+      <PdfPreviewModal
+        open={previewModalOpen}
+        onClose={() => setPreviewModalOpen(false)}
+        title={generatedReport?.filename || 'Generated Attendance Report'}
+        subtitle={
+          generatedReport
+            ? `${generatedReport.customerName} · ${generatedReport.locationName} · ${generatedReport.month} ${generatedReport.year}`
+            : undefined
+        }
+        fileName={generatedReport?.filename || 'attendance-report.pdf'}
+        pdfBytes={generatedPdfBytes}
+        fallbackImageDataUrl={generatedPreviewImg}
+        onDownload={handleDownloadGeneratedPdf}
+      />
     </div>
   );
 };

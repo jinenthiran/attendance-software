@@ -233,9 +233,18 @@ export function matchCustomerLocation(
   };
 }
 
-export function mapSpreadsheetRowsToCustomers(
+export type MandatoryCustomerField = 'Customer Name' | 'Location Name' | 'Full Address';
+
+export interface ParsedImportRow {
+  rowNumber: number;
+  data: Omit<CustomerLocation, 'id'>;
+  missingFields: MandatoryCustomerField[];
+  isValid: boolean;
+}
+
+export function parseSpreadsheetRowsWithValidation(
   rows: Array<Record<string, unknown>>
-): Array<Omit<CustomerLocation, 'id'>> {
+): ParsedImportRow[] {
   const pickField = (row: Record<string, unknown>, candidates: string[]): string => {
     const entries = Object.entries(row);
     for (const candidate of candidates) {
@@ -251,25 +260,51 @@ export function mapSpreadsheetRowsToCustomers(
     return '';
   };
 
-  return rows
-    .map((row) => {
-      const customerName = pickField(row, ['Customer Name', 'Customer', 'Client Name', 'Client']);
-      const locationName = pickField(row, ['Location Name', 'Location', 'Branch', 'Site Name', 'Site']);
-      const fullAddress = pickField(row, ['Full Address', 'Address', 'Site Address', 'Registered Address']);
-      const city = pickField(row, ['City', 'Town']);
-      const state = pickField(row, ['State', 'Province']);
-      const pinCode = pickField(row, ['PIN Code', 'Pincode', 'PIN', 'Zip', 'Postal Code']);
-      const customerCode = pickField(row, [
-        'Customer Identification Number',
-        'Customer ID',
-        'Customer Code',
-        'Code',
-        'CIN',
-      ]);
-      const rawStatus = pickField(row, ['Status', 'State Status']).toLowerCase();
-      const status: 'Active' | 'Inactive' = rawStatus === 'inactive' ? 'Inactive' : 'Active';
+  const results: ParsedImportRow[] = [];
 
-      return {
+  rows.forEach((row, idx) => {
+    const customerName = pickField(row, ['Customer Name', 'Customer', 'Client Name', 'Client']);
+    const locationName = pickField(row, [
+      'Location Name',
+      'Location',
+      'Branch',
+      'Site Name',
+      'Site',
+    ]);
+    const fullAddress = pickField(row, [
+      'Full Address',
+      'Address',
+      'Site Address',
+      'Registered Address',
+    ]);
+    const city = pickField(row, ['City', 'Town']);
+    const state = pickField(row, ['State', 'Province']);
+    const pinCode = pickField(row, ['PIN Code', 'Pincode', 'PIN', 'Zip', 'Postal Code']);
+    const customerCode = pickField(row, [
+      'Customer Identification Number',
+      'Customer ID',
+      'Customer Code',
+      'Code',
+      'CIN',
+    ]);
+    const rawStatus = pickField(row, ['Status', 'State Status']).toLowerCase();
+    const status: 'Active' | 'Inactive' = rawStatus === 'inactive' ? 'Inactive' : 'Active';
+
+    const hasAnyValue = Boolean(
+      customerName || locationName || fullAddress || city || state || pinCode || customerCode
+    );
+    if (!hasAnyValue) {
+      return;
+    }
+
+    const missingFields: MandatoryCustomerField[] = [];
+    if (!customerName) missingFields.push('Customer Name');
+    if (!locationName) missingFields.push('Location Name');
+    if (!fullAddress) missingFields.push('Full Address');
+
+    results.push({
+      rowNumber: idx + 2,
+      data: {
         customerName,
         locationName,
         fullAddress,
@@ -278,7 +313,19 @@ export function mapSpreadsheetRowsToCustomers(
         pinCode,
         ...(customerCode ? { customerCode } : {}),
         status,
-      };
-    })
-    .filter((item) => item.customerName.length > 0 && item.locationName.length > 0 && item.fullAddress.length > 0);
+      },
+      missingFields,
+      isValid: missingFields.length === 0,
+    });
+  });
+
+  return results;
+}
+
+export function mapSpreadsheetRowsToCustomers(
+  rows: Array<Record<string, unknown>>
+): Array<Omit<CustomerLocation, 'id'>> {
+  return parseSpreadsheetRowsWithValidation(rows)
+    .filter((item) => item.isValid)
+    .map((item) => item.data);
 }

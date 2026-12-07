@@ -2,6 +2,7 @@ export interface ParsedGeminiError {
   status: number;
   isQuotaError: boolean;
   isDailyQuota: boolean;
+  isTransientError: boolean;
   retryAfterSeconds: number | null;
   userMessage: string;
 }
@@ -91,6 +92,7 @@ export function parseGeminiError(err: unknown): ParsedGeminiError {
       status: 400,
       isQuotaError: false,
       isDailyQuota: false,
+      isTransientError: false,
       retryAfterSeconds: null,
       userMessage:
         'Gemini API key is missing or invalid. Please check your key in the Settings > Secrets panel.',
@@ -107,6 +109,7 @@ export function parseGeminiError(err: unknown): ParsedGeminiError {
       status: 403,
       isQuotaError: false,
       isDailyQuota: false,
+      isTransientError: false,
       retryAfterSeconds: null,
       userMessage:
         'Gemini API access was denied for the current key. Please verify your API key in Settings > Secrets.',
@@ -142,8 +145,32 @@ export function parseGeminiError(err: unknown): ParsedGeminiError {
       status: 429,
       isQuotaError: true,
       isDailyQuota,
+      isTransientError: false,
       retryAfterSeconds,
       userMessage,
+    };
+  }
+
+  const isTransientError =
+    nested?.code === 503 ||
+    nested?.code === 502 ||
+    nested?.code === 504 ||
+    nested?.status === 'UNAVAILABLE' ||
+    combined.includes('UNAVAILABLE') ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded') ||
+    lower.includes('temporarily unavailable') ||
+    lower.includes('service unavailable');
+
+  if (isTransientError) {
+    return {
+      status: 503,
+      isQuotaError: false,
+      isDailyQuota: false,
+      isTransientError: true,
+      retryAfterSeconds: 5,
+      userMessage:
+        'The AI model is experiencing temporary high demand. Please retry in a few seconds or continue with manual date entry.',
     };
   }
 
@@ -153,6 +180,7 @@ export function parseGeminiError(err: unknown): ParsedGeminiError {
       status: 404,
       isQuotaError: false,
       isDailyQuota: false,
+      isTransientError: false,
       retryAfterSeconds: null,
       userMessage: 'The configured AI model is temporarily unavailable. Please retry or enter dates manually.',
     };
@@ -163,6 +191,7 @@ export function parseGeminiError(err: unknown): ParsedGeminiError {
     status: 500,
     isQuotaError: false,
     isDailyQuota: false,
+    isTransientError: false,
     retryAfterSeconds: null,
     userMessage:
       cleanFallback && !cleanFallback.startsWith('{')

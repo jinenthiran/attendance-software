@@ -35,6 +35,15 @@ test('parseGeminiError handles missing API key cleanly', () => {
   assert.ok(parsed.userMessage.includes('Settings > Secrets'));
 });
 
+test('parseGeminiError detects transient 503 high demand errors cleanly', () => {
+  const err503 = `{"error":{"code":503,"message":"This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.","status":"UNAVAILABLE"}}`;
+  const parsed = parseGeminiError(new Error(err503));
+  assert.equal(parsed.status, 503);
+  assert.equal(parsed.isTransientError, true);
+  assert.equal(parsed.isQuotaError, false);
+  assert.ok(!parsed.userMessage.includes('{'));
+});
+
 test('formatHumanRetryDuration and chunkArray work as expected', () => {
   assert.equal(formatHumanRetryDuration(11725), '3h 15m');
   assert.equal(formatHumanRetryDuration(45), '45s');

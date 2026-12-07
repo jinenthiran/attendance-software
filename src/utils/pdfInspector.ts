@@ -1,6 +1,6 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfjsWorker from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import { PdfFieldBox, PdfTemplateLayout } from '../types/attendance';
+import { PdfDayCellCoord, PdfFieldBox, PdfTemplateLayout } from '../types/attendance';
 import { analyzePageSpans, TextSpanInput } from './pdfTemplateEngine';
 import { normalizeText } from './locationMatcher';
 import {
@@ -86,7 +86,7 @@ function sampleFieldColorsFromCanvas(
       const avgG = bg / bgPixels.length / 255;
       const avgB = bb / bgPixels.length / 255;
       // Preserve crisp white unless there is an explicit tinted header/box fill
-      if (avgR < 0.96 || avgG < 0.96 || avgB < 0.96) {
+      if (avgR < 0.985 || avgG < 0.985 || avgB < 0.985) {
         backgroundColor = {
           r: Number(avgR.toFixed(3)),
           g: Number(avgG.toFixed(3)),
@@ -279,6 +279,52 @@ export async function inspectPdfWithPdfJs(
         chosen.employeeField
       ),
     };
+
+    if (chosen.calendarTable && chosen.calendarTable.layoutType === 'horizontal_register') {
+      const ct = chosen.calendarTable;
+      const sampleRowFill = (pdfYBottom: number, pdfYTop: number) => {
+        try {
+          const sx = Math.max(0, Math.floor((ct.gridLeftX + 2) * scale));
+          const sw = Math.min(width - sx, Math.max(12, Math.floor((ct.colWidth - 4) * scale)));
+          const sy = Math.max(0, Math.floor((pageHeight - pdfYTop) * scale));
+          const sh = Math.min(height - sy, Math.max(6, Math.floor((pdfYTop - pdfYBottom) * scale)));
+          if (sw < 4 || sh < 4) return undefined;
+          const px = ctx.getImageData(sx, sy, sw, sh).data;
+          const lights: Array<{ r: number; g: number; b: number }> = [];
+          for (let p = 0; p < px.length; p += 4) {
+            const lum = 0.299 * px[p] + 0.587 * px[p + 1] + 0.114 * px[p + 2];
+            if (lum > 205) lights.push({ r: px[p], g: px[p + 1], b: px[p + 2] });
+          }
+          if (lights.length < 8) return undefined;
+          const avgR = lights.reduce((s, c) => s + c.r, 0) / lights.length / 255;
+          const avgG = lights.reduce((s, c) => s + c.g, 0) / lights.length / 255;
+          const avgB = lights.reduce((s, c) => s + c.b, 0) / lights.length / 255;
+          return {
+            r: Number(avgR.toFixed(3)),
+            g: Number(avgG.toFixed(3)),
+            b: Number(avgB.toFixed(3)),
+          };
+        } catch {
+          return undefined;
+        }
+      };
+
+      const rowH = ct.headerHeight || 30;
+      const headerBottom = ct.headerY - Math.round(rowH * 0.36) + 2;
+      const headerTop = headerBottom + Math.max(10, rowH - 4);
+      const markBottom = headerBottom - rowH + 2;
+      const markTop = headerBottom - 2;
+      const sampledHeaderBg = sampleRowFill(headerBottom, headerTop);
+      const sampledCellBg = sampleRowFill(markBottom, markTop);
+      chosen = {
+        ...chosen,
+        calendarTable: {
+          ...ct,
+          ...(sampledHeaderBg ? { headerBgColor: sampledHeaderBg } : {}),
+          ...(sampledCellBg ? { cellBgColor: sampledCellBg } : {}),
+        },
+      };
+    }
   }
 
   const isScannedOrImage = chosen.rawTextPreview.trim().length < 20 && chosen.dayCells.length === 0;
@@ -343,6 +389,31 @@ function checkInkInFieldRegion(
   return darkPixels >= 6;
 }
 
+function countDarkInkInPdfBox(
+  ctx: CanvasRenderingContext2D,
+  canvasWidth: number,
+  canvasHeight: number,
+  pageHeight: number,
+  scale: number,
+  xLeft: number,
+  xRight: number,
+  yBottom: number,
+  yTop: number
+): number {
+  const rx = Math.max(0, Math.floor(xLeft * scale));
+  const rw = Math.min(canvasWidth - rx, Math.ceil((xRight - xLeft) * scale));
+  const ry = Math.max(0, Math.floor((pageHeight - yTop) * scale));
+  const rh = Math.min(canvasHeight - ry, Math.ceil((yTop - yBottom) * scale));
+  if (rw < 3 || rh < 3) return 0;
+  const imgData = ctx.getImageData(rx, ry, rw, rh).data;
+  let darkPixels = 0;
+  for (let p = 0; p < imgData.length; p += 4) {
+    const lum = 0.299 * imgData[p] + 0.587 * imgData[p + 1] + 0.114 * imgData[p + 2];
+    if (lum < 170) darkPixels++;
+  }
+  return darkPixels;
+}
+
 export async function verifyModifiedPdfWithPdfJs(options: {
   generatedPdfBytes: Uint8Array;
   pageIndex: number;
@@ -355,6 +426,9 @@ export async function verifyModifiedPdfWithPdfJs(options: {
   locationField: PdfFieldBox | null;
   monthField: PdfFieldBox | null;
   addressField: PdfFieldBox | null;
+  dayCells?: PdfDayCellCoord[];
+  expectedDaysInMonth?: number;
+  expectedPresentDays?: number[];
   isScannedOrImage: boolean;
 }): Promise<{
   verified: boolean;
@@ -395,11 +469,13 @@ export async function verifyModifiedPdfWithPdfJs(options: {
     addressField: options.addressField,
   });
 
-  // Render preview and inspect visual ink pixels inside all three field boxes
+  // Render preview and inspect visual ink pixels inside all three field boxes & calendar grid
   let previewDataUrl: string | null = null;
   let hasLocationInk = true;
   let hasMonthInk = true;
   let hasAddressInk = true;
+  let calendarVisualOk = true;
+  const calendarVisualFailures: string[] = [];
 
   if (typeof document !== 'undefined') {
     const baseVp = page.getViewport({ scale: 1.0 });
@@ -440,13 +516,70 @@ export async function verifyModifiedPdfWithPdfJs(options: {
         options.addressField,
         options.addressField?.maxLines ?? 3
       );
+
+      if (options.dayCells && options.dayCells.length >= 28 && options.expectedDaysInMonth) {
+        const invalidHeadersWithInk: number[] = [];
+        for (const cell of options.dayCells) {
+          if (cell.day > options.expectedDaysInMonth && typeof cell.headerY === 'number') {
+            const left = (cell.colLeftX ?? cell.x - cell.cellWidth / 2) + 2;
+            const right = (cell.colRightX ?? cell.x + cell.cellWidth / 2) - 2;
+            const ink = countDarkInkInPdfBox(
+              ctx,
+              canvas.width,
+              canvas.height,
+              baseVp.height,
+              scale,
+              left,
+              right,
+              cell.headerY - 2,
+              cell.headerY + 10
+            );
+            if (ink > 4) invalidHeadersWithInk.push(cell.day);
+          }
+        }
+        if (invalidHeadersWithInk.length > 0) {
+          calendarVisualOk = false;
+          calendarVisualFailures.push(
+            `Invalid date columns still visible visually: ${invalidHeadersWithInk.join(', ')}.`
+          );
+        }
+
+        if (options.expectedPresentDays && options.expectedPresentDays.length > 0) {
+          const missingMarks: number[] = [];
+          for (const d of options.expectedPresentDays) {
+            if (d < 1 || d > options.expectedDaysInMonth) continue;
+            const cell = options.dayCells.find((c) => c.day === d);
+            if (!cell) continue;
+            const left = (cell.colLeftX ?? cell.x - cell.cellWidth / 2) + 2;
+            const right = (cell.colRightX ?? cell.x + cell.cellWidth / 2) - 2;
+            const ink = countDarkInkInPdfBox(
+              ctx,
+              canvas.width,
+              canvas.height,
+              baseVp.height,
+              scale,
+              left,
+              right,
+              cell.y - 2,
+              cell.y + 11
+            );
+            if (ink < 3) missingMarks.push(d);
+          }
+          if (missingMarks.length > 0) {
+            calendarVisualOk = false;
+            calendarVisualFailures.push(
+              `Missing visible "P" attendance mark in day column(s): ${missingMarks.join(', ')}.`
+            );
+          }
+        }
+      }
     }
   }
 
-  const allVisualInkOk = hasLocationInk && hasMonthInk && hasAddressInk;
+  const allVisualInkOk = hasLocationInk && hasMonthInk && hasAddressInk && calendarVisualOk;
   const verified = threePointResult.allPassed && allVisualInkOk;
 
-  const extraVisualFailures: string[] = [];
+  const extraVisualFailures: string[] = [...calendarVisualFailures];
   if (!hasLocationInk) extraVisualFailures.push('No visible customer ink found in "Location:" box.');
   if (!hasMonthInk) extraVisualFailures.push('No visible month/year ink found in heading box.');
   if (!hasAddressInk) extraVisualFailures.push('ADDRESS REPLACEMENT FAILED. THE ORIGINAL ADDRESS HAS NOT BEEN MODIFIED.');
